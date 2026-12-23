@@ -6,9 +6,10 @@ import os
 import shutil
 import sys
 import time
+from datetime import datetime
 
 from . import config, store
-from .analyze import improve_prompt, workflow_report
+from .analyze import compare, improve_prompt, workflow_report
 
 HOOK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py")
 MARK = "cctune/hook.py"
@@ -27,44 +28,106 @@ def _fmt(n):
 def cmd_scan(a):
     details = store.scan(since_days=a.days)
     print(f"{'id':9} {'start':16} {'project':16} {'workflow':18} {'agents':>6} {'turns':>6} {'api $':>8} "
-          f"{'avoid%':>6} {'peak':>6}  title")
+          f"{'waste':>6} {'peak':>7}  title")
     for d in details[: a.limit]:
         s = d["summary"]
-        sid = s['id'][:8] + ("*" if s.get("live") else " ")
-        print(f"{sid:9} {(s['start'] or '')[:16]:16} {s['project'][:16]:16} {s['workflow'][:18]:18} {s['n_agents']:>6} "
-              f"{s['turns']:>6} {s.get('usd', 0):>8.2f} {s['avoidable_pct']:>6.0%} {_fmt(s['peak_ctx']):>6}  "
+        sid = s["id"][:8] + ("*" if s["live"] else " ")
+        print(f"{sid:9} {(s['start'] or '')[:16]:16} {s['project'][:16]:16} {s['workflow'][:18]:18} "
+              f"{s['n_agents']:>6} {s['turns']:>6} {s['usd']:>8.2f} {s['waste_pct']:>6.0%} {_fmt(s['peak_ctx']):>7}  "
               f"{(s['title'] or '')[:50]}")
-    print("(* = active in the last 5 minutes; pass an id to `cctune session`)")
+    print("(* = active in the last 5 minutes; waste = measured, see `cctune session <id>`)")
 
 
 def cmd_session(a):
-    for d in store.scan():
-        if d["summary"]["id"].startswith(a.id):
-            s = d["summary"]
-            print(f"{s['title']}  [{s['workflow']}]  {s['id']}  {s['cwd']}")
-            print(f"api-equivalent ${s.get('usd', 0):.2f}  weighted {_fmt(s['weighted'])}  "
-                  f"avoidable ~{s['avoidable_pct']:.0%} (~${s.get('avoidable_usd', 0):.2f})")
-            for ag in d["agents"]:
-                print(f"  {ag['type'][:20]:20} turns {ag['turns']:>4}  ${ag.get('usd', 0):>7.2f}  weighted {_fmt(ag['weighted']):>7}  "
-                      f"peak {_fmt(ag['peak_ctx']):>6}  avoidable {_fmt(ag['avoidable']):>6}")
-            print("findings:")
-            for f in d["findings"]:
-                print(f"  - [{f['rule']}] {f['agent']}: {f['detail']}")
-            return
-    print("no such session", file=sys.stderr)
-    sys.exit(1)
+    d = next((d for d in store.scan() if d["summary"]["id"].startswith(a.id)), None)
+    if not d:
+        sys.exit("no such session")
+    s = d["summary"]
+    print(f"{s['title']}  [{s['workflow']}]  {s['id']}  {s['cwd']}")
+    print(f"API-equivalent ${s['usd']:.2f}   measured waste ${s['waste_usd']:.2f} ({s['waste_pct']:.0%})   "
+          f"possible savings up to ${s['potential_usd']:.2f} ({s['potential_pct']:.0%})")
+    if s["unknown_models"]:
+        print(f"no list price for {', '.join(s['unknown_models'])}: priced like the newest model of that family")
+    for ag in d["agents"]:
+        print(f"  {ag['type'][:20]:20} turns {ag['turns']:>4}  ${ag['usd']:>7.2f}  waste ${ag['waste_usd']:>6.2f}  "
+              f"peak {_fmt(ag['peak_ctx']):>7}  {ag['description'] or ''}")
+    for level, head in (("waste", "measured waste"), ("potential", "possible savings (upper bounds)"),
+                        ("info", "worth knowing (overlaps with the above)")):
+        fs = [f for f in d["findings"] if f["level"] == level and not f["minor"]]
+        if fs:
+            print(head + ":")
+            for f in fs:
+                print(f"  ${f['usd']:>6.2f}  [{f['rule']}] {f['agent']}: {f['detail']}")
+    minor = sum(f["minor"] for f in d["findings"])
+    if minor:
+        print(f"({minor} findings under 1% of the session's cost not shown)")
+
+
+def cmd_verify(a):
+    """Check our prices against the totals Claude Code writes into its own transcripts."""
+    rows = [d["summary"] for d in store.scan()]
+    checked = [s for s in rows if s["check"]]
+    print(f"{'session':9} {'Claude Code':>12} {'cctune':>9} {'diff':>7}  title")
+    for s in checked:
+        c = s["check"]
+        print(f"{s['id'][:8]:9} {c['reported']:>12.2f} {c['ours']:>9.2f} {c['ours'] / c['reported'] - 1:>+7.1%}  "
+              f"{(s['title'] or '')[:50]}")
+    if checked:
+        r, o = (sum(s["check"][k] for s in checked) for k in ("reported", "ours"))
+        print(f"{'total':9} {r:>12.2f} {o:>9.2f} {o / r - 1:>+7.1%}")
+        print("A gap of a few percent below is expected: Claude Code makes small background calls (titles, "
+              "summaries) that it doesn't write to transcripts.")
+    else:
+        print("no session has a recorded total yet (Claude Code writes one when a session ends)")
+    unknown = sorted({m for s in rows for m in s["unknown_models"]})
+    if unknown:
+        print(f"models without a list price: {', '.join(unknown)}. Set them under \"prices\" in {config.CONFIG_PATH}")
+
+
+def _workflow(details, name):
+    if name:
+        return name
+    from collections import Counter
+    c = Counter(d["summary"]["workflow"] for d in details if d["summary"]["workflow"] != "(no skill)")
+    if not c:
+        sys.exit("no workflows found")
+    return c.most_common(1)[0][0]
+
+
+def cmd_mark(a):
+    m = store.add_mark(a.note, a.workflow)
+    print(f"marked {time.strftime('%Y-%m-%d %H:%M', time.localtime(m['t']))}: {a.note}. After a few more runs: cctune compare"
+          + (f" --workflow {a.workflow}" if a.workflow else ""))
+
+
+def cmd_compare(a):
+    details = store.scan()
+    wf = _workflow(details, a.workflow)
+    if a.since:
+        try:
+            split, label = datetime.fromisoformat(a.since).timestamp(), a.since
+        except ValueError:
+            sys.exit("--since takes a date like 2026-12-20 or 2026-12-20T15:00")
+    else:
+        ms = [m for m in store.marks() if m.get("workflow") in (None, wf)]
+        if not ms:
+            sys.exit("no change marked yet. Run `cctune mark \"what I changed\"` when you change a workflow, "
+                     "or pass --since DATE")
+        split, label = ms[-1]["t"], ms[-1]["note"]
+    c = compare(details, wf, split)
+    print(f"{wf}: runs before vs after \"{label}\"  (medians; {c['n']['before']} before, {c['n']['after']} after)")
+    f = {"usd": "${:.2f}", "usd_per_turn": "${:.3f}", "waste_pct": "{:.1%}", "error_rate": "{:.1%}"}
+    show = lambda k, v: "-" if v is None else f.get(k, "{:,.0f}").format(v)
+    for r in c["rows"]:
+        ch = "" if r["change"] is None else f"{r['change']:+.0%}"
+        print(f"  {r['label']:24} {show(r['key'], r['before']):>10} {show(r['key'], r['after']):>10} {ch:>7}  ({r['kind']})")
+    if not c["enough"]:
+        print("Too few runs to conclude anything: tasks differ in size, so wait for at least 5 on each side.")
 
 
 def cmd_suggest(a):
     details = store.scan()
-    wf = a.workflow
-    if not wf:
-        from collections import Counter
-        c = Counter(d["summary"]["workflow"] for d in details if d["summary"]["workflow"] != "(no skill)")
-        if not c:
-            print("no workflows found")
-            return
-        wf = c.most_common(1)[0][0]
+    wf = _workflow(details, a.workflow)
     rep = workflow_report(details, wf, last_n=a.last)
     text = improve_prompt(rep)
     if a.out:
@@ -96,9 +159,9 @@ def cmd_install(a):
         if not a.uninstall:
             entry = {"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}
             if ev == "PreToolUse":
-                entry["matcher"] = "Read|Bash|Edit|Write|MultiEdit|NotebookEdit"
+                entry["matcher"] = "Read|Bash|SendMessage"
             elif ev == "PostToolUse":
-                entry["matcher"] = "Read|Bash"
+                entry["matcher"] = "Read|Bash|SendMessage"
             hooks[ev].append(entry)
         if not hooks[ev]:
             del hooks[ev]
@@ -193,6 +256,16 @@ def main(argv=None):
     s.add_argument("--last", type=int, default=12)
     s.add_argument("--out")
     s.set_defaults(fn=cmd_suggest)
+    s = sub.add_parser("mark", help="note that you changed a workflow, to compare runs before and after")
+    s.add_argument("note")
+    s.add_argument("--workflow", help="only this workflow (default: all)")
+    s.set_defaults(fn=cmd_mark)
+    s = sub.add_parser("compare", help="cost and quality signals of a workflow before vs after a change")
+    s.add_argument("--workflow")
+    s.add_argument("--since", help="date of the change (default: the last mark)")
+    s.set_defaults(fn=cmd_compare)
+    s = sub.add_parser("verify", help="check cctune's costs against Claude Code's own totals")
+    s.set_defaults(fn=cmd_verify)
     s = sub.add_parser("install-hooks", help="register the live hook in Claude Code settings")
     s.add_argument("--project", help="install into <dir>/.claude/settings.local.json instead of user settings")
     s.add_argument("--uninstall", action="store_true")

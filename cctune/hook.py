@@ -9,7 +9,7 @@ Modes (``~/.cctune/config.json`` "mode", or env CCTUNE_MODE):
   off      do nothing
   shadow   only log what it would do (default; zero effect on the agent)
   advise   after a wasteful call, add a short hint to the agent's context
-  enforce  deny a wasteful read ONCE with an explanation; an identical retry
+  enforce  deny a wasteful call ONCE with an explanation; an identical retry
            is always allowed, so the agent keeps the final say
 
 It never returns "allow" (that would bypass permission prompts).
@@ -23,24 +23,19 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from reads import CHARS_PER_TOKEN, classify  # noqa: E402  (this file runs as a script)
+
 HOME = os.environ.get("CCTUNE_HOME", os.path.expanduser("~/.cctune"))
 STATE_DIR = os.path.join(HOME, "live")
 LOG = os.path.join(HOME, "interventions.jsonl")
 KEYS = os.path.join(HOME, "hook-input-keys.json")
 
-READ_CMD = re.compile(r"(?:^|[;&|(]\s*|\s)(cat|sed|head|tail|nl|less|bat)\s")
-CAT_CMD = re.compile(r"(?:^|[;&|(]\s*|\s)cat\s")
-LIMITED = re.compile(r"\|\s*(head|grep|sed|tail|wc|awk|cut)\b")
-PATH_RE = re.compile(
-    r"(?<![\w$])((?:~|/|\.{1,2}/)?[\w.\-/]*[\w\-]\.(?:java|py|md|txt|json|jsonl|xml|"
-    r"yaml|yml|toml|js|mjs|ts|tsx|jsx|go|rs|kt|scala|sh|gradle|properties|cfg|ini|"
-    r"sql|html|css|c|h|cc|cpp|hpp|rb|swift|proto))\b"
-)
-EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 
 def _cfg():
-    c = {"mode": "shadow", "large_read_lines": 400, "big_output_chars": 20000}
+    c = {"mode": "shadow", "large_read_tokens": 6000, "big_output_tokens": 8000,
+         "resume_idle_minutes": 5, "resume_min_tokens": 80000}
     try:
         with open(os.path.join(HOME, "config.json")) as f:
             c.update({k: v for k, v in json.load(f).items() if k in c})
@@ -51,13 +46,6 @@ def _cfg():
     return c
 
 
-def _norm(p, cwd):
-    p = os.path.expanduser(p)
-    if not os.path.isabs(p) and cwd:
-        p = os.path.join(cwd, p)
-    return os.path.normpath(p)
-
-
 def _mtime(p):
     try:
         return os.stat(p).st_mtime_ns
@@ -65,44 +53,14 @@ def _mtime(p):
         return None
 
 
-def _lines(p, cap=100000):
-    try:
-        n = 0
-        with open(p, "rb") as f:
-            for _ in f:
-                n += 1
-                if n >= cap:
-                    break
-        return n
-    except OSError:
-        return 0
-
-
-def read_info(tool, inp, cwd):
-    """(signature, [paths], whole_file) for read-like calls, else None."""
-    if tool == "Read":
-        p = inp.get("file_path")
-        if not p:
-            return None
-        p = _norm(p, cwd)
-        whole = inp.get("offset") is None and inp.get("limit") is None
-        return f"Read|{p}|{inp.get('offset')}|{inp.get('limit')}", [p], whole
-    if tool == "Bash":
-        cmd = (inp.get("command") or "").strip()
-        if not READ_CMD.search(cmd):
-            return None
-        m = re.match(r"\s*cd\s+([^\s;&|]+)\s*(?:&&|;)", cmd)
-        base = _norm(m.group(1), cwd) if m else cwd
-        paths = []
-        for p in PATH_RE.findall(cmd):
-            n = _norm(p, base)
-            if n not in paths:
-                paths.append(n)
-        if not paths:
-            return None
-        whole = bool(CAT_CMD.search(cmd)) and not LIMITED.search(cmd)
-        return "Bash|" + cmd, paths, whole
-    return None
+def _tokens(paths):
+    n = 0
+    for p in paths:
+        try:
+            n += os.path.getsize(p)
+        except OSError:
+            pass
+    return int(n / CHARS_PER_TOKEN)
 
 
 class State:
@@ -117,8 +75,9 @@ class State:
             self.d = json.loads(self.fh.read() or "{}")
         except ValueError:
             self.d = {}
+        if not self.d:
+            _forget_old()
         self.d.setdefault("reads", {})     # sig -> {"mtimes": [...], "n": call index}
-        self.d.setdefault("edited", {})    # path -> call index
         self.d.setdefault("denied", [])    # sigs denied once
         self.d.setdefault("pending", {})   # sig -> hint for PostToolUse
         self.d.setdefault("n", 0)
@@ -130,6 +89,13 @@ class State:
         self.fh.flush()
         fcntl.flock(self.fh, fcntl.LOCK_UN)
         self.fh.close()
+
+
+def _forget_old(days=7):
+    for fn in os.listdir(STATE_DIR):
+        p = os.path.join(STATE_DIR, fn)
+        if time.time() - os.path.getmtime(p) > days * 86400:
+            os.remove(p)
 
 
 def log(row):
@@ -162,32 +128,65 @@ def _record_keys(data):
         pass
 
 
-def check_pre(st, tool, inp, cwd, cfg):
-    """Return (rule, message) for a wasteful call, else (None, None)."""
-    info = read_info(tool, inp, cwd)
-    if not info:
+def idle_agent(data):
+    """(idle minutes, context tokens) of the subagent a SendMessage call targets, if it can be found."""
+    to = str((data.get("tool_input") or {}).get("to") or "")
+    base = (data.get("transcript_path") or "")[:-len(".jsonl")]
+    if not re.fullmatch(r"[\w-]+", to) or not base:
+        return None
+    path = os.path.join(base, "subagents", f"agent-{to}.jsonl")
+    try:
+        idle = (time.time() - os.path.getmtime(path)) / 60
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - 400_000))
+            tail = f.read().decode("utf-8", "replace").split("\n")
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        u = (r.get("message") or {}).get("usage") if r.get("type") == "assistant" else None
+        if u and not r.get("isApiErrorMessage"):
+            return idle, sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                     "cache_read_input_tokens"))
+    return None
+
+
+def check_pre(st, data, info, cfg):
+    """(signature, rule, message) for a call; rule is None if nothing is wrong with it."""
+    if data.get("tool_name") == "SendMessage":
+        found = idle_agent(data)
+        if found and found[0] >= cfg["resume_idle_minutes"] and found[1] >= cfg["resume_min_tokens"]:
+            to = data["tool_input"]["to"]
+            return f"SendMessage|{to}", "stale_resume", (
+                f"cctune: agent {to} has been idle for {found[0]:.0f} minutes, so its 5-minute prompt cache has "
+                f"expired. Messaging it re-writes its whole context (~{found[1] // 1000}k tokens) at the full "
+                "cache-write price. If a short summary of its work is enough, start a fresh agent with that summary "
+                "instead. If its full context is needed, send the same message again.")
         return None, None, None
-    sig, paths, whole = info
+    if not info or not info["paths"]:
+        return None, None, None
+    sig, paths = info["sig"], info["paths"]
     if any("/.claude/projects/" in p and p.endswith(".jsonl") for p in paths):
         return sig, "transcript_read", (
             "cctune: this reads a raw Claude Code session transcript (.jsonl), which is mostly JSON "
-            "metadata. Prefer a handoff/summary file from the orchestrator, or grep for the specific text you need.")
+            "metadata. Prefer a handoff or summary file, or grep for the specific text you need.")
+    if not info["pure"]:  # the command does more than read: repeating or blocking it is not our call
+        return sig, None, None
     prev = st.d["reads"].get(sig)
-    if prev:
-        mt = [_mtime(p) for p in paths]
-        edited = any(st.d["edited"].get(p, -1) > prev["n"] for p in paths)
-        if mt == prev["mtimes"] and not edited:
-            return sig, "reread", (
-                f"cctune: you already ran this exact read {st.d['n'] - prev['n']} tool calls ago and the "
-                "file has not changed since; its output is still in your context (unless the conversation "
-                "was compacted). Reuse it instead of re-reading. If you truly need it again, retry the same call.")
-    if whole:
-        n = sum(_lines(p) for p in paths if os.path.isfile(p))
-        if n > cfg["large_read_lines"]:
-            return sig, "large_read", (
-                f"cctune: this reads ~{n} lines whole. Every later turn re-pays those tokens. Prefer "
-                "`grep -n <symbol>` to locate, then read only the needed line ranges (Read offset/limit or "
-                "`sed -n A,Bp`). If you need the whole file, retry the same call.")
+    if prev and [_mtime(p) for p in paths] == prev["mtimes"] and None not in prev["mtimes"]:
+        return sig, "reread", (
+            f"cctune: you already ran this exact read {st.d['n'] - prev['n']} tool calls ago and the file has not "
+            "changed since, so its output is still in your context. Reuse it. If you do need it again, retry the "
+            "same call.")
+    n = _tokens(info["whole"])
+    if n > cfg["large_read_tokens"]:
+        return sig, "large_read", (
+            f"cctune: this reads about {n // 1000}k tokens of whole files, and every later turn re-reads them from "
+            "cache. If you need only part, use `grep -n` to find it and read that line range. If you need all of it, "
+            "retry the same call.")
     return sig, None, None
 
 
@@ -221,27 +220,20 @@ def handle(data):
                 return None
             seen.append(key)
             del seen[:-400]
+        info = classify(tool, inp, cwd)
+        target = str(inp.get("command") or inp.get("file_path") or inp.get("to") or "")[:200]
         if ev == "PreToolUse":
             st.d["n"] += 1
-            if tool in EDIT_TOOLS:
-                p = inp.get("file_path") or inp.get("notebook_path")
-                if p:
-                    st.d["edited"][_norm(p, cwd)] = st.d["n"]
-                return None
-            sig, rule, msg = check_pre(st, tool, inp, cwd, cfg)
-            if sig:
-                info = read_info(tool, inp, cwd)
-                st.d["reads"][sig] = {"mtimes": [_mtime(p) for p in info[1]], "n": st.d["n"]}
-            target = (inp.get("command") or inp.get("file_path") or "")[:200]
+            sig, rule, msg = check_pre(st, data, info, cfg)
             if sig and sig in st.d["denied"]:  # the agent insisted: let it through
                 st.d["denied"].remove(sig)
                 log({**base, "rule": rule or "retry", "action": "retry_allowed", "target": target})
                 return None
             if not rule:
                 return None
-            if cfg["mode"] == "enforce" and rule in ("reread", "large_read"):
+            hint_only = rule == "transcript_read"
+            if cfg["mode"] == "enforce" and not hint_only:
                 st.d["denied"].append(sig)
-                st.d["reads"].pop(sig, None)  # so the retry is not flagged again
                 log({**base, "rule": rule, "action": "denied", "target": target})
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                "permissionDecision": "deny",
@@ -249,27 +241,30 @@ def handle(data):
             if cfg["mode"] in ("advise", "enforce"):
                 st.d["pending"][sig] = [rule, msg]
             else:
-                log({**base, "rule": rule, "action": "would_" + ("deny" if rule != "transcript_read" else "advise"),
-                     "target": target})
+                log({**base, "rule": rule, "action": "would_advise" if hint_only else "would_deny", "target": target})
             return None
-        if ev == "PostToolUse":
-            info = read_info(tool, inp, cwd)
+        if ev == "PostToolUse":  # only fires when the call succeeded
+            sig = f"SendMessage|{inp.get('to')}" if tool == "SendMessage" else (info or {}).get("sig")
             hints = []
-            if info and info[0] in st.d["pending"]:
-                rule, msg = st.d["pending"].pop(info[0])
+            if sig and sig in st.d["pending"]:
+                rule, msg = st.d["pending"].pop(sig)
                 hints.append(msg)
-                log({**base, "rule": rule, "action": "advised",
-                     "target": (inp.get("command") or inp.get("file_path") or "")[:200]})
-            size = len(json.dumps(data.get("tool_response", "")))
-            if tool == "Bash" and not info and size > cfg["big_output_chars"]:
-                msg = (f"cctune: that command printed ~{size // 4:,} tokens, which stay in context for the rest "
-                       "of this session. Next time pipe through `tail -n 80` / `grep`, or redirect to a file "
-                       "and read only the relevant part.")
+                log({**base, "rule": rule, "action": "advised", "target": target})
+            paths = (info or {}).get("paths")
+            if paths and info["pure"]:
+                st.d["reads"][sig] = {"mtimes": [_mtime(p) for p in paths], "n": st.d["n"]}
+            resp = data.get("tool_response")
+            text = resp.get("stdout") if isinstance(resp, dict) and isinstance(resp.get("stdout"), str) else \
+                json.dumps(resp or "")
+            size = int(len(text) / CHARS_PER_TOKEN)
+            if tool == "Bash" and not paths and size > cfg["big_output_tokens"]:
                 if cfg["mode"] in ("advise", "enforce"):
-                    hints.append(msg)
-                log({**base, "rule": "big_output",
-                     "action": "advised" if cfg["mode"] in ("advise", "enforce") else "would_advise",
-                     "target": (inp.get("command") or "")[:200], "tokens": size // 4})
+                    hints.append(
+                        f"cctune: that command printed about {size // 1000}k tokens, which stay in context for the rest "
+                        "of this session. Next time pipe it through `tail -n 80` or `grep`, or redirect it to a file "
+                        "and read only the relevant part.")
+                log({**base, "rule": "big_output", "tokens": size, "target": target,
+                     "action": "advised" if cfg["mode"] in ("advise", "enforce") else "would_advise"})
             if hints:
                 out = {"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                               "additionalContext": "\n".join(hints)}}

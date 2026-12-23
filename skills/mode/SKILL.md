@@ -16,9 +16,9 @@ Requested: $ARGUMENTS
 Modes:
 - `off`: the hook does nothing.
 - `shadow` (default): logs what it would have done; agents see nothing.
-- `advise`: calls run normally; after a reread, a whole read of a big file, a transcript read or a huge
-  command output, the agent gets a one-line hint.
-- `enforce`: rereads and whole reads of files over 400 lines are denied once with a reason; an identical
+- `advise`: calls run normally; after a reread, a whole read of a big file, a transcript read, a huge
+  command output or a message to a large subagent with an expired cache, the agent gets a one-line hint.
+- `enforce`: rereads, whole reads of files over about 6k tokens, and messages to large idle subagents are denied once with a reason; an identical
   retry always goes through, so the agent keeps the final say.
 
 Suggest moving one step at a time and checking the dashboard's "Live hook activity" table in between.

@@ -6,11 +6,11 @@ Observe and tune Claude Code token usage, especially in multi-agent workflows, w
 
 cctune reads the transcripts Claude Code already writes (`~/.claude/projects/**/*.jsonl`, including subagent transcripts) and:
 
-1. **Measures** price-weighted tokens per session, agent and day. It also shows how context grows over turns and what each tool result costs while it stays in context.
-2. **Detects waste**: re-reads of unchanged files, the same file read by several subagents, whole-file dumps, huge command output, raw transcript reads, and agents whose context keeps growing.
-3. **Suggests config changes** per workflow (skill), ranked by estimated impact and risk. It can export them as a prompt for Claude Code to apply.
-4. **Intervenes live** with an optional hook. The hook nudges a running agent, or in enforce mode blocks a wasteful read once; a retry always goes through.
-5. **Tracks improvement** on a local dashboard: cost per run of each workflow over time, so you can see whether a change helped.
+1. **Measures** what each session, agent and day cost at API list prices, how context grows, and what each tool result costs while it stays in context.
+2. **Finds waste**: context written to the cache a second time because the cache had expired (the largest item in our own multi-agent runs), repeated reads, oversized dumps, and files that several subagents read. Measured waste and upper-bound estimates are reported separately.
+3. **Suggests config changes** per workflow (skill), with dollar amounts and risk. It can export them as a prompt for Claude Code to apply.
+4. **Intervenes live** with an optional hook. The hook nudges a running agent, or in enforce mode blocks a wasteful call once; a retry always goes through.
+5. **Tracks improvement**: mark a change, then compare cost and quality signals of the runs before and after it.
 
 No dependencies. Python 3.9+ stdlib only. Everything stays on your machine.
 
@@ -42,8 +42,11 @@ pip install -e .            # or run in place with: python3 -m cctune ...
 cctune scan                 # sessions table in the terminal
 cctune session <id-prefix>  # per-agent breakdown and findings
 cctune serve                # dashboard at http://127.0.0.1:8765
+cctune verify               # check cctune's costs against Claude Code's own totals
 cctune suggest --workflow my-skill --out improve.md
-claude "$(cat improve.md)"  # let Claude apply the suggestions, then compare runs on the dashboard
+claude "$(cat improve.md)"  # let Claude apply the suggestions
+cctune mark "handoff files between phases" --workflow my-skill
+cctune compare --workflow my-skill   # after some more runs: before vs after
 ```
 
 ## Live hook
@@ -60,7 +63,17 @@ cctune install-hooks --uninstall
 |---|---|
 | `shadow` (default) | none: only logs what it would have done, shown under "Live hook activity" |
 | `advise` | after a wasteful call, adds a short hint to the agent's context (PostToolUse `additionalContext`) |
-| `enforce` | denies a re-read of an unchanged file, or a whole read of a large file, **once** with an explanation; an identical retry is always allowed |
+| `enforce` | denies a wasteful call **once** with an explanation; an identical retry is always allowed |
+
+| rule | fires when |
+|---|---|
+| `stale_resume` | an agent messages a subagent that has been idle for over 5 minutes and holds over 80k tokens: its cache has expired, so the whole context is written again |
+| `reread` | the exact read already succeeded in this agent's context and the file has not changed |
+| `large_read` | whole files of more than about 6k tokens are read |
+| `transcript_read` | a raw session transcript is read (hint only, never blocked) |
+| `big_output` | a command printed more than about 8k tokens (hint only) |
+
+Commands that do more than read are never blocked. Each agent has its own record. If you installed the hook before `stale_resume` existed, run `cctune install-hooks` again to add the `SendMessage` matcher.
 
 The hook never returns `allow`, so it never bypasses permission prompts. Any internal error is swallowed, so it can't break a tool call. Its state resets on compaction.
 
@@ -70,21 +83,31 @@ Recommended rollout: run in `shadow` for a few days, check on the dashboard that
 
 - **API-equivalent cost**: every API response in your transcripts is priced at list rates for its model (`cctune/pricing.py`, overridable with `prices` in the config). Cache writes are priced by their real TTL: 1.25× input for 5 minutes, 2× for 1 hour.
 - **Plan limits**: Claude Code shares your 5-hour and weekly limit usage only with status line scripts. `cctune install-statusline` adds one that shows `5h 24% · 7d 41% · ctx 34%` and logs samples to `~/.cctune/usage.jsonl` for the dashboard. If you already had a status line, it is kept and its output shown first. `--uninstall` restores it.
-- **Value**: `cctune plan --name Max --usd 100` makes the dashboard compare this month's API-equivalent usage with what you pay. It also estimates how many API dollars 1% of each window is worth.
+- **Value**: `cctune plan --name Max --usd 100` makes the dashboard compare this month's API-equivalent usage with what you pay. It also estimates how many API dollars 1% of each window is worth, once a window has risen by at least 5 points while cctune was recording.
 - **Limit hits**: requests blocked by a 5-hour or weekly limit are read from the transcripts, so this history goes back as far as your transcripts do.
 
-## How "weighted tokens" work
+## How the numbers are made, and how far to trust them
 
-Dollar figures come from `pricing.py`. The waste heuristics use relative weights (default: input 1.0, cache write 2.0, cache read 0.05, output 5.0, calibrated to Opus 5.5 with 1-hour cache writes). Change them with `weights` in `~/.cctune/config.json`.
+**Cost.** Every API response in the transcripts, including subagents and compaction calls, is priced at its model's list price and real cache TTL. Responses copied into a continued session are counted once. Claude Code records its own running total in some transcripts; `cctune verify` compares the two. On the maintainer's sessions cctune comes out 0-4% lower, because small background calls (titles, summaries) never reach the transcripts.
 
-Avoidable cost is a **heuristic upper bound**. Per tool result, it is the tokens written to cache plus the tokens re-read on every later turn until compaction, counted when that result was a redundant re-read or a duplicate of another agent's read. For oversize dumps, only the part over ~4k tokens counts.
+**Tool results.** The API reports context size per turn, not per tool result. cctune estimates a result from its length, calibrated per agent on turns with a single result (about 2.5 characters per token, not the usual 4), and caps it at the growth the API reported. A result costs one cache write plus one cache read for every later turn until the context is cut.
+
+**Measured waste** is money the transcript shows was spent twice:
+- *Cache rebuilds*: tokens that had been cached and were written again, times the difference between the write and read price. The cause (idle agent, usage limit, model switch, ...) is inferred from the time gap and what happened in between.
+- *Re-reads*: a read whose lines were already in that agent's context, compared by content. A read after an edit doesn't count.
+
+"Measured" doesn't mean all of it can be avoided: a fresh agent or a compacted session has its own, smaller, start-up cost.
+
+**Possible savings** are upper bounds: the part of large dumps beyond 6k tokens, and lines another agent had already read. The agent may well have needed them.
+
+**Before/after comparisons** use medians and need at least 5 runs on each side. Prompts, interruptions and failed tool calls are only rough signals of quality, so check the work itself too.
 
 ## Roadmap
 
 - Benchmark harness: run task × config × N seeds in worktrees and plot the Pareto frontier of success vs cost.
-- Record config hashes per run, so the dashboard can mark when a workflow's prompts changed.
+- Detect workflow changes automatically instead of with `cctune mark`.
 - Contextual-bandit model routing per agent role.
-- More detectors: dead-end exploration, retry loops, cache-breaking config changes.
+- More detectors: dead-end exploration, retry loops.
 
 ## Contributing
 

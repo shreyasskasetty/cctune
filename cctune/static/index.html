@@ -144,12 +144,13 @@ code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
     <div class="sub">Each dot is one run. Lower is better. Click a dot to open that session.</div>
     <div class="row2">
       <div><div class="small" style="margin-bottom:4px">API-equivalent cost per run</div><div id="wtrend"></div></div>
-      <div><div class="small" style="margin-bottom:4px">Estimated avoidable share per run</div><div id="atrend"></div></div>
+      <div><div class="small" style="margin-bottom:4px">Measured waste per run <span class="muted">(share of cost)</span></div><div id="atrend"></div></div>
     </div>
     <div class="row2" style="margin-top:14px">
       <div>
         <h2>Agents in this workflow <span class="muted small">(last 12 runs)</span></h2>
         <div class="scroll" id="wagents"></div>
+        <div id="wcmp" style="margin-top:18px"></div>
       </div>
       <div>
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
@@ -168,7 +169,7 @@ code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
     </div>
     <div class="row2" style="margin-top:12px">
       <div>
-        <div class="small" style="margin-bottom:6px">API-equivalent cost by agent <span class="muted">(light part = estimated avoidable)</span></div>
+        <div class="small" style="margin-bottom:6px">API-equivalent cost by agent <span class="muted">(light part = measured waste)</span></div>
         <div id="dagents"></div>
       </div>
       <div>
@@ -178,7 +179,7 @@ code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
     </div>
     <div class="small" style="margin:14px 0 6px">Context size per turn, by agent <span class="muted">(each turn re-reads the whole context; compactions reset it)</span></div>
     <div class="mult" id="dctx"></div>
-    <div class="small" style="margin:14px 0 6px">Most expensive tool results <span class="muted">(tokens × turns they stayed in context)</span></div>
+    <div class="small" style="margin:14px 0 6px">Most expensive tool results <span class="muted">(writing them to cache, then re-reading them every turn they stayed in context)</span></div>
     <div class="scroll" id="dcarry" style="max-height:320px"></div>
   </section>
 
@@ -209,7 +210,6 @@ let STATE = { days: "30", data: null, wf: null, sel: null, sort: ["start", -1], 
 const KINDS = [["cache_read","Cache read","--series-1"],["cache_write","Cache write","--series-2"],
                ["output","Output","--series-3"],["input","Input (uncached)","--series-4"]];
 const usd = v => { v = +v || 0; if (v === 0) return "$0"; return v >= 1000 ? "$" + (v/1000).toFixed(1) + "k" : v >= 100 ? "$" + v.toFixed(0) : v >= 1 ? "$" + v.toFixed(2) : "$" + v.toFixed(3); };
-const money = () => "";
 const left = ts => { const s = ts - Date.now()/1000; if (s <= 0) return "reset";
   const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return s < 86400 ? `${h}h ${String(m).padStart(2,"0")}m` : new Date(ts*1000).toLocaleString(undefined, {weekday:"short", hour:"numeric"}); };
 
@@ -239,7 +239,7 @@ function yAxis(svg, H, M, W, max, fmtY) {
 function stackedBars(host, rows, keys, fmtV = fmt) {
   host.innerHTML = ""; if (!rows.length) { host.innerHTML = '<div class="empty">No usage in this range.</div>'; return; }
   const W = host.clientWidth || 800, H = 240, M = {t: 10, r: 8, b: 26, l: 48};
-  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Daily weighted token usage, stacked by token kind"}, host);
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Daily API-equivalent cost, stacked by token kind"}, host);
   const tot = r => keys.reduce((s, k) => s + r[k[0]], 0);
   const max = niceMax(Math.max(...rows.map(tot)));
   yAxis(svg, H, M, W, max, fmtV);
@@ -276,7 +276,7 @@ function lineChart(host, pts, {fmtY, max, onClick, label}) {
   const cross = el("line", {y1: M.t, y2: H - M.b, stroke: css("--text-secondary"), "stroke-dasharray": "3 3", opacity: 0}, svg);
   const dots = pts.map((p, i) => el("circle", {cx: sx(i), cy: sy(p.y), r: 4, fill: css("--seq"), stroke: css("--surface-1"), "stroke-width": 2}, svg));
   const last = pts[pts.length - 1];
-  const lt = el("text", {x: sx(pts.length - 1) - 6, y: sy(last.y) - 9, "text-anchor": "end", style: "fill:var(--text-primary)"}, svg); lt.textContent = fmtY(last.y);
+  const lt = el("text", {x: sx(pts.length - 1) - 6, y: sy(last.y) + (pts.length > 1 && pts[pts.length - 2].y > last.y ? 18 : -9), "text-anchor": "end", style: "fill:var(--text-primary)"}, svg); lt.textContent = fmtY(last.y);
   const hit = el("rect", {x: M.l, y: M.t, width: iw, height: ih, fill: "transparent", style: "cursor:pointer"}, svg);
   const near = e => { const x = e.clientX - svg.getBoundingClientRect().left; let b = 0;
     pts.forEach((p, i) => { if (Math.abs(sx(i) - x) < Math.abs(sx(b) - x)) b = i; }); return b; };
@@ -300,12 +300,14 @@ function utilChart(host, series) {
   const iw = W - M.l - M.r, ih = H - M.t - M.b, sx = t => M.l + iw * (t - t0) / (t1 - t0), sy = v => M.t + ih * (1 - Math.min(100, v) / 100);
   for (let i = 0; i <= 3; i++) { const t = t0 + (t1 - t0) * i / 3; const tx = el("text", {x: sx(t), y: H - 8, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle"}, svg);
     tx.textContent = new Date(t*1000).toLocaleString(undefined, {month: "short", day: "numeric", hour: "numeric"}); }
-  S.forEach(s => { const pts = series[s[0]];
+  const ends = S.map(s => sy(series[s[0]].slice(-1)[0].pct));
+  if (ends.length > 1 && Math.abs(ends[0] - ends[1]) < 12) { const up = ends[0] <= ends[1] ? 0 : 1; ends[up] -= 6; ends[1 - up] = ends[up] + 12; }
+  S.forEach((s, si) => { const pts = series[s[0]];
     // break the line where a window resets
     let d = ""; pts.forEach((p, i) => { d += (i && pts[i-1].resets_at === p.resets_at ? "L" : "M") + sx(p.t) + "," + sy(p.pct); });
     el("path", {d, fill: "none", stroke: css(s[2]), "stroke-width": 2, "stroke-linejoin": "round"}, svg);
     const last = pts[pts.length - 1]; el("circle", {cx: sx(last.t), cy: sy(last.pct), r: 4, fill: css(s[2]), stroke: css("--surface-1"), "stroke-width": 2}, svg);
-    const lt = el("text", {x: sx(last.t) + 7, y: sy(last.pct) + 4, style: "fill:var(--text-primary)"}, svg); lt.textContent = last.pct.toFixed(0) + "%"; });
+    const lt = el("text", {x: sx(last.t) + 7, y: ends[si] + 4, style: "fill:var(--text-primary)"}, svg); lt.textContent = last.pct.toFixed(0) + "%"; });
   const cross = el("line", {y1: M.t, y2: H - M.b, stroke: css("--text-secondary"), "stroke-dasharray": "3 3", opacity: 0}, svg);
   const hit = el("rect", {x: M.l, y: M.t, width: iw, height: ih, fill: "transparent"}, svg);
   hit.addEventListener("mousemove", e => { const t = t0 + (e.clientX - svg.getBoundingClientRect().left - M.l) / iw * (t1 - t0);
@@ -323,7 +325,7 @@ function renderSubscription(d) {
     return `<div class="meter ${c.pct >= 80 ? "hot" : ""}"><div class="top"><span class="small">${label}</span><span class="small muted">resets in ${esc(left(c.resets_at))}</span></div>
       <div class="v">${c.pct.toFixed(0)}%${c.pct >= 80 ? ' <span class="small status-warn">▲ near limit</span>' : ""}</div>
       <div class="track"><div class="fill" style="width:${Math.min(100, c.pct)}%"></div></div>
-      <div class="small muted">${pp ? `≈ ${usd(pp.usd_per_pct)} of API value per 1% · full window ≈ ${usd(pp.usd_per_pct * 100)}` : "updated " + esc(new Date(c.t*1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}))}</div></div>`; };
+      <div class="small muted">${pp ? `≈ ${usd(pp.usd_per_pct)} of API value per 1% · full window ≈ ${usd(pp.usd_per_pct * 100)} (±${pct(pp.error)}, this machine only)` : "updated " + esc(new Date(c.t*1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}))}</div></div>`; };
   const value = plan && plan.usd_per_month
     ? `<div class="meter"><div class="top"><span class="small">API value this month vs your plan</span><span class="small muted">${esc(plan.name || "")} ${usd(plan.usd_per_month)}/mo</span></div>
        <div class="v">${(sub.api_usd_month / plan.usd_per_month).toFixed(1)}×</div><div class="small muted">${usd(sub.api_usd_month)} at API list prices so far this month · ${usd(sub.api_usd_30d)} in the last 30 days</div></div>`
@@ -355,14 +357,15 @@ function sparkline(host, series, compactions) {
 
 // ---------- rendering
 function renderTiles(d) {
-  const S = d.sessions, w = S.reduce((s, x) => s + x.weighted, 0), av = S.reduce((s, x) => s + x.avoidable, 0);
+  const S = d.sessions;
   const cr = S.reduce((s, x) => s + (x.tokens.cache_read || 0), 0), all = S.reduce((s, x) => s + (x.tokens.cache_read || 0) + (x.tokens.cache_write || 0) + (x.tokens.input || 0), 0);
   const live = S.filter(s => s.live).length;
-  const u = S.reduce((s, x) => s + (x.usd || 0), 0), au = S.reduce((s, x) => s + (x.avoidable_usd || 0), 0);
+  const u = S.reduce((s, x) => s + (x.usd || 0), 0), wu = S.reduce((s, x) => s + x.waste_usd, 0), pu = S.reduce((s, x) => s + x.potential_usd, 0);
   const tiles = [[S.length, "sessions"], [usd(u), "API-equivalent cost"],
-    [pct(w ? av / w : 0), "estimated avoidable (" + usd(au) + ")"], [pct(all ? cr / all : 0), "cache hit ratio"],
+    [usd(wu), "measured waste (" + pct(u ? wu / u : 0) + ")", "Spent twice: context written to the cache again after it expired, and repeated reads"],
+    [usd(pu), "possible savings, upper bound", "Large whole-file reads and outputs, and lines several agents read. Some of it was needed."], [pct(all ? cr / all : 0), "cache hit ratio"],
     [fmt(Math.max(0, ...S.map(s => s.peak_ctx))), "largest context seen"], [live, "active now"]];
-  $("#tiles").innerHTML = tiles.map(t => `<div class="card tile"><div class="v">${t[0]}</div><div class="l">${t[1]}</div></div>`).join("");
+  $("#tiles").innerHTML = tiles.map(t => `<div class="card tile" title="${esc(t[2] || "")}"><div class="v">${t[0]}</div><div class="l">${t[1]}</div></div>`).join("");
 }
 
 function renderDaily(d) {
@@ -376,7 +379,7 @@ function renderDaily(d) {
 }
 
 const COLS = [["start","Started"],["project","Project"],["workflow","Workflow"],["title","Title"],["n_agents","Agents","n"],
-  ["turns","Turns","n"],["usd","API cost","n"],["avoidable_pct","Avoidable","n"],["peak_ctx","Peak ctx","n"],["cache_hit","Cache hit","n"]];
+  ["turns","Turns","n"],["usd","API cost","n"],["waste_pct","Waste","n"],["peak_ctx","Peak ctx","n"],["cache_hit","Cache hit","n"]];
 function renderSessions(d) {
   const [k, dir] = STATE.sort;
   const S = d.sessions.slice().sort((a, b) => (a[k] > b[k] ? 1 : a[k] < b[k] ? -1 : 0) * dir);
@@ -384,7 +387,7 @@ function renderSessions(d) {
   $("#sessions").innerHTML = `<table><thead><tr>${COLS.map(c => `<th class="${c[2]||""}" data-k="${c[0]}">${c[1]}${k===c[0]?(dir>0?" ↑":" ↓"):""}</th>`).join("")}</tr></thead><tbody>` +
     S.map(s => `<tr class="click ${STATE.sel===s.id?"sel":""}" data-id="${s.id}"><td>${s.live?'<span class="live" title="active"></span>':""}${esc(dt(s.start))}</td><td>${esc(s.project)}</td>
       <td>${esc(s.workflow)}</td><td><div class="trunc" title="${esc(s.prompt||s.title)}">${esc(s.title)}</div></td><td class="n">${s.n_agents}</td><td class="n">${s.turns}</td>
-      <td class="n">${usd(s.usd)}</td><td class="n">${pct(s.avoidable_pct)}</td><td class="n">${fmt(s.peak_ctx)}</td><td class="n">${pct(s.cache_hit)}</td></tr>`).join("") + "</tbody></table>";
+      <td class="n">${usd(s.usd)}</td><td class="n">${pct(s.waste_pct)}</td><td class="n">${fmt(s.peak_ctx)}</td><td class="n">${pct(s.cache_hit)}</td></tr>`).join("") + "</tbody></table>";
   $("#sessions").querySelectorAll("th").forEach(th => th.onclick = () => { const kk = th.dataset.k; STATE.sort = [kk, STATE.sort[0] === kk ? -STATE.sort[1] : -1]; renderSessions(STATE.data); });
   $("#sessions").querySelectorAll("tr.click").forEach(tr => tr.onclick = () => openSession(tr.dataset.id));
 }
@@ -406,21 +409,28 @@ async function renderWorkflow(name) {
   const rep = await (await fetch("/api/workflow?name=" + encodeURIComponent(name))).json();
   STATE.prompt = rep.prompt;
   const t = rep.trend;
-  if (t.length >= 2) { const a = t.slice(0, Math.ceil(t.length/2)), b = t.slice(Math.ceil(t.length/2));
-    const av = x => x.reduce((s, r) => s + r.usd, 0) / x.length; const ch = (av(b) - av(a)) / av(a);
-    $("#wfmeta").innerHTML = `${rep.runs} runs · avg of recent half vs earlier half of runs: <b class="${ch <= 0 ? "status-ok" : "status-warn"}">${ch <= 0 ? "▼" : "▲"} ${pct(Math.abs(ch))}</b> API cost per run`;
-  } else $("#wfmeta").textContent = `${rep.runs} run${rep.runs === 1 ? "" : "s"}`;
-  const extra = r => `<div>${usd(r.usd)} · ${pct(r.avoidable_pct)} avoidable · ${r.n_agents} agents · peak ${fmt(r.peak_ctx)}</div>`;
+  $("#wfmeta").textContent = `${rep.runs} run${rep.runs === 1 ? "" : "s"}`;
+  renderCompare(rep.compare);
+  const extra = r => `<div>${usd(r.usd)} · ${pct(r.waste_pct)} waste · ${r.n_agents} agents · peak ${fmt(r.peak_ctx)}</div>`;
   lineChart($("#wtrend"), t.map(r => ({...r, y: r.usd, tipExtra: extra(r)})), {fmtY: usd, onClick: p => openSession(p.id), label: "API-equivalent cost per run"});
-  lineChart($("#atrend"), t.map(r => ({...r, y: r.avoidable_pct, tipExtra: extra(r)})),
-    {fmtY: v => (v*100).toFixed(0)+"%", max: Math.max(0.05, niceMax(Math.max(...t.map(r => r.avoidable_pct), 0.01))), onClick: p => openSession(p.id), label: "Avoidable share per run"});
-  $("#wagents").innerHTML = rep.agent_types.length ? `<table><thead><tr><th>Agent</th><th class="n" title="agent instances across the last 12 runs">Instances</th><th class="n">Avg cost</th><th class="n">Avg turns</th><th class="n">Avg peak ctx</th><th class="n">Avoidable</th><th>Model</th></tr></thead><tbody>` +
+  lineChart($("#atrend"), t.map(r => ({...r, y: r.waste_pct, tipExtra: extra(r)})),
+    {fmtY: v => (v*100).toFixed(0)+"%", max: Math.max(0.05, niceMax(Math.max(...t.map(r => r.waste_pct), 0.01))), onClick: p => openSession(p.id), label: "Measured waste share per run"});
+  $("#wagents").innerHTML = rep.agent_types.length ? `<table><thead><tr><th>Agent</th><th class="n" title="agent instances across the last 12 runs">Instances</th><th class="n">Avg cost</th><th class="n">Avg turns</th><th class="n">Avg peak ctx</th><th class="n">Waste</th><th>Model</th></tr></thead><tbody>` +
     rep.agent_types.map(a => `<tr><td>${esc(a.type)}</td><td class="n">${a.runs}</td><td class="n">${usd(a.avg_usd)}</td><td class="n">${a.avg_turns.toFixed(0)}</td>
-      <td class="n">${fmt(a.avg_peak)}${a.avg_peak > 150000 ? ' <span class="status-warn" title="over 150k">▲</span>' : ""}</td><td class="n">${pct(a.avoidable_pct)}</td><td class="small">${esc(Object.keys(a.models).map(m => (m||"?").replace("claude-","")).join(", "))}</td></tr>`).join("") + "</tbody></table>" : "";
+      <td class="n">${fmt(a.avg_peak)}${a.avg_peak > 150000 ? ' <span class="status-warn" title="over 150k">▲</span>' : ""}</td><td class="n">${pct(a.waste_pct)}</td><td class="small">${esc(Object.keys(a.models).map(m => (m||"?").replace("claude-","")).join(", "))}</td></tr>`).join("") + "</tbody></table>" : "";
   $("#sugg").innerHTML = rep.suggestions.length ? rep.suggestions.map(s => `<div class="sugg"><h3>${esc(s.title)}
-      <span class="badge">${s.impact >= .005 ? "≈" + pct(s.impact) : "<1%"} of cost</span><span class="badge">risk: ${esc(s.risk)}</span></h3>
+      <span class="badge">${usd(s.usd)} · ${pct(s.impact)} of cost</span><span class="badge">${esc(s.basis)}</span><span class="badge">risk: ${esc(s.risk)}</span></h3>
       <div class="small muted">${esc(s.why)}</div>${s.evidence.length ? "<ul>" + s.evidence.map(e => `<li>${esc(e)}</li>`).join("") + "</ul>" : ""}
       <div class="small"><b>Change:</b> ${esc(s.action)}</div></div>`).join("") : '<div class="empty">Nothing stands out for this workflow.</div>';
+}
+
+function renderCompare(c) {
+  if (!c) { $("#wcmp").innerHTML = '<div class="small muted">Changed this workflow? Run <code>cctune mark "what I changed"</code> to compare runs before and after here.</div>'; return; }
+  const f = {usd, usd_per_turn: usd, waste_pct: pct, error_rate: pct, peak_ctx: fmt}, show = (k, v) => v == null ? "–" : (f[k] || (x => x.toFixed(0)))(v);
+  $("#wcmp").innerHTML = `<h2>Before vs after: ${esc(c.mark.note)} <span class="muted small">(${esc(dt(c.mark.t * 1000))} · medians · ${c.n.before} runs before, ${c.n.after} after)</span></h2>` +
+    (c.enough ? "" : '<div class="small status-warn">Too few runs to conclude anything yet: tasks differ in size, so wait for at least 5 on each side.</div>') +
+    `<table><thead><tr><th>Metric</th><th>Kind</th><th class="n">Before</th><th class="n">After</th><th class="n">Change</th></tr></thead><tbody>` +
+    c.rows.map(r => `<tr><td>${esc(r.label)}</td><td class="muted">${r.kind}</td><td class="n">${show(r.key, r.before)}</td><td class="n">${show(r.key, r.after)}</td><td class="n">${r.change == null ? "" : (r.change > 0 ? "+" : "") + (r.change * 100).toFixed(0) + "%"}</td></tr>`).join("") + "</tbody></table>";
 }
 
 async function openSession(id) {
@@ -429,31 +439,31 @@ async function openSession(id) {
   if (d.error) return;
   const s = d.summary; $("#detail").hidden = false;
   $("#dtitle").textContent = s.title || s.id;
-  $("#dmeta").textContent = `${s.project} · ${s.workflow} · ${dt(s.start)} · ${usd(s.usd)} API-equivalent · ${pct(s.avoidable_pct)} avoidable · ${s.id.slice(0, 8)}`;
+  $("#dmeta").textContent = `${s.project} · ${s.workflow} · ${dt(s.start)} · ${usd(s.usd)} API-equivalent · ${usd(s.waste_usd)} measured waste (${pct(s.waste_pct)})${s.check ? ` · Claude Code recorded ${usd(s.check.reported)}, cctune ${usd(s.check.ours)} for the same period` : ""} · ${s.id.slice(0, 8)}`;
   // agent bars
   const A = d.agents.slice().sort((a, b) => b.usd - a.usd), max = Math.max(...A.map(a => a.usd), 1e-9);
   const host = $("#dagents"); host.innerHTML = "";
   const W = host.clientWidth || 500, rowH = 26, H = A.length * rowH + 4, L = 150, R = 70;
-  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Weighted tokens by agent"}, host);
-  A.forEach((a, i) => { const y = i * rowH + 4, w = (W - L - R) * a.usd / max, wa = (W - L - R) * a.avoidable_usd / max;
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Cost by agent"}, host);
+  A.forEach((a, i) => { const y = i * rowH + 4, w = (W - L - R) * a.usd / max, wa = (W - L - R) * a.waste_usd / max;
     const t = el("text", {x: L - 8, y: y + 14, "text-anchor": "end", style: "fill:var(--text-primary)"}, svg); t.textContent = a.type.length > 22 ? a.type.slice(0, 21) + "…" : a.type;
     el("rect", {x: L, y, width: Math.max(2, w), height: rowH - 8, rx: 4, fill: css("--seq")}, svg);
     if (wa > 1) el("rect", {x: L + Math.max(2, w) - wa, y, width: wa, height: rowH - 8, fill: css("--seq-soft"), opacity: .9}, svg);
     const v = el("text", {x: L + Math.max(2, w) + 6, y: y + 14}, svg); v.textContent = usd(a.usd);
     const hit = el("rect", {x: 0, y, width: W, height: rowH, fill: "transparent"}, svg);
     hit.addEventListener("mousemove", e => showTip(e, `<b>${esc(a.type)}</b>${a.description ? `<div>${esc(a.description)}</div>` : ""}
-      <div>${a.turns} turns · ${esc((a.model||"").replace("claude-",""))}</div><div>API cost <b>${usd(a.usd)}</b> · avoidable ≈ <b>${usd(a.avoidable_usd)}</b></div>
+      <div>${a.turns} turns · ${esc((a.model||"").replace("claude-",""))}</div><div>API cost <b>${usd(a.usd)}</b> · waste <b>${usd(a.waste_usd)}</b></div>
       <div>context ${fmt(a.first_ctx)} → ${fmt(a.peak_ctx)} · cache hit ${pct(a.cache_hit)}</div>`));
     hit.addEventListener("mouseleave", hideTip); });
-  $("#dfind").innerHTML = d.findings.length ? `<table><tbody>` + d.findings.map(f => `<tr><td><span class="rule">${esc(f.rule)}</span></td><td><div class="small"><b>${esc(f.agent)}</b></div><div class="small muted">${esc(f.detail)}</div></td><td class="n small">${f.cost ? fmt(f.cost) : ""}</td></tr>`).join("") + "</tbody></table>" : '<div class="empty">No findings.</div>';
+  $("#dfind").innerHTML = d.findings.some(f => !f.minor) ? `<table><tbody>` + d.findings.filter(f => !f.minor).map(f => `<tr><td><span class="rule">${esc(f.rule)}</span><div class="small muted">${{waste: "measured", potential: "upper bound", info: "context"}[f.level]}</div></td><td><div class="small"><b>${esc(f.agent)}</b></div><div class="small muted">${esc(f.detail)}</div></td><td class="n small">${f.usd ? usd(f.usd) : ""}</td></tr>`).join("") + "</tbody></table>" : '<div class="empty">No findings.</div>';
   const mult = $("#dctx"); mult.innerHTML = "";
-  d.agents.forEach(a => { const m = document.createElement("div"); m.className = "m";
+  d.agents.filter(a => a.ctx_series.length).forEach(a => { const m = document.createElement("div"); m.className = "m";
     m.innerHTML = `<div class="t"><span class="trunc" style="max-width:130px" title="${esc(a.description||a.type)}">${esc(a.type)}</span><span class="muted">${fmt(a.first_ctx)} → <b style="color:var(--text-primary)">${fmt(a.peak_ctx)}</b></span></div>`;
     mult.appendChild(m); const sp = document.createElement("div"); m.appendChild(sp); sparkline(sp, a.ctx_series);
     const f = document.createElement("div"); f.className = "small muted"; f.textContent = `${a.turns} turns${a.compactions ? " · " + a.compactions + " compactions" : ""}`; m.appendChild(f); });
-  const C = d.agents.flatMap(a => a.top_carry.map(c => ({...c, agent: a.type}))).sort((a, b) => b.cost - a.cost).slice(0, 25);
+  const C = d.agents.flatMap(a => a.top_carry.map(c => ({...c, agent: a.type}))).sort((a, b) => b.usd - a.usd).slice(0, 25);
   $("#dcarry").innerHTML = `<table><thead><tr><th>Agent</th><th>Tool</th><th>Call</th><th class="n">Tokens</th><th class="n">Turns carried</th><th class="n">Cost</th><th>Flag</th></tr></thead><tbody>` +
-    C.map(c => `<tr><td>${esc(c.agent)}</td><td>${esc(c.tool)}</td><td><div class="trunc mono" title="${esc(c.target)}">${esc(c.target)}</div></td><td class="n">${fmt(c.tokens)}</td><td class="n">${c.carry_turns}</td><td class="n">${fmt(c.cost)}</td><td>${c.kind ? `<span class="rule">${esc(c.kind)}</span>` : ""}</td></tr>`).join("") + "</tbody></table>";
+    C.map(c => `<tr><td>${esc(c.agent)}</td><td>${esc(c.tool)}</td><td><div class="trunc mono" title="${esc(c.target)}">${esc(c.target)}</div></td><td class="n">${fmt(c.tokens)}</td><td class="n">${c.carry_turns}</td><td class="n">${usd(c.usd)}</td><td>${c.kind ? `<span class="rule">${esc(c.kind)}</span>` : ""}</td></tr>`).join("") + "</tbody></table>";
   $("#detail").scrollIntoView({behavior: "smooth", block: "start"}); history.replaceState(null, "", "?session=" + id);
 }
 

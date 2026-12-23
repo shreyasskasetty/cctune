@@ -1,9 +1,30 @@
-"""Turn parsed agents into session summaries, findings and workflow suggestions."""
+"""Turn parsed agents into session summaries, findings and workflow suggestions.
+
+All costs are USD at API list prices. Two kinds of number are kept apart:
+
+waste      measured: money the transcript shows was spent twice (context written to the cache again
+           after it expired; a file read again while its content was still in context)
+potential  an upper bound: spending that a different setup *might* avoid (large dumps, several
+           agents reading the same lines). The agent may have needed it.
+"""
 
 import os
 from collections import Counter, defaultdict
+from statistics import median
+
+from .parse import DUP_MIN, KINDS, OVERSIZE_TOKENS, epoch, overlap
 
 PEAK_CTX_WARN = 150_000
+BASE_CTX_WARN = 30_000
+CAUSES = {
+    "agent_resumed": "an idle subagent got a new message after its 5-minute cache had expired",
+    "agent_idle": "the subagent paused longer than its cache lives",
+    "limit_pause": "work resumed after a usage-limit pause",
+    "user_away": "the conversation was idle longer than its cache lives",
+    "slow_tool": "a tool call ran longer than the cache lives",
+    "model_switch": "the model was changed mid-session (caches are per model)",
+    "prefix_changed": "something early in the context changed (tools, system prompt), which voids the cache",
+}
 
 
 def _short(p, root):
@@ -12,123 +33,143 @@ def _short(p, root):
     return p.replace(os.path.expanduser("~"), "~")
 
 
-def _cmd(ev):
+def _call(ev, root):
     inp = ev.get("input") or {}
     s = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("description") or ""
-    return " ".join(str(s).split())[:160]
+    return " ".join(_short(str(s), root).split())[:160]
+
+
+def _label(a):
+    return a["type"] + (f" ({a['description']})" if a.get("description") else "")
+
+
+def _mark_cross_agent(agents):
+    """Reads whose lines an earlier agent of the session had already read."""
+    seen = {}  # path -> {line hash: first agent}
+    rows = sorted(((ev["ts"] or "", i, a["agent_id"], ev) for i, a in enumerate(agents)
+                   for ev in a["events"] if ev["paths"] and not ev["error"]), key=lambda r: r[:2])
+    for _, _, aid, ev in rows:
+        others = {h for p in ev["paths"] for h, who in seen.get(p, {}).items() if who != aid}
+        if ev["kind"] is None and len(ev["lines"]) >= 5:
+            f = overlap(ev["lines"], others)
+            if f >= DUP_MIN:
+                ev["kind"], ev["potential"] = "cross_dup", ev["usd"] * f
+        for p in ev["paths"]:
+            d = seen.setdefault(p, {})
+            for h in ev["lines"]:
+                d.setdefault(h, aid)
+
+
+def _agent_row(a, root):
+    kinds = defaultdict(lambda: {"count": 0, "usd": 0.0})
+    for ev in a["events"]:
+        if ev["kind"]:
+            kinds[ev["kind"]]["count"] += 1
+            kinds[ev["kind"]]["usd"] += ev["waste"] + ev["potential"]
+    rebuild = sum(r["usd"] for r in a["rebuilds"])
+    if a["rebuilds"]:
+        kinds["cache_rebuild"] = {"count": len(a["rebuilds"]), "usd": rebuild}
+    tok, ctx = a["tokens"], a["ctx_series"]
+    prompt = tok["input"] + tok["cache_write"] + tok["cache_read"]
+    step = max(1, len(ctx) // 60)
+    return {
+        **{k: a[k] for k in ("agent_id", "type", "description", "model", "turns", "tokens", "first_ctx", "peak_ctx",
+                             "base_usd", "compactions", "tool_calls", "errors")},
+        "usd": a["usd_total"], "usd_by_kind": a["usd"],
+        "waste_usd": rebuild + sum(e["waste"] for e in a["events"]),
+        "potential_usd": sum(e["potential"] for e in a["events"]),
+        "cache_hit": tok["cache_read"] / prompt if prompt else 0,
+        "ctx_series": ctx[::step] + ctx[-1:],
+        "flags": dict(kinds),
+        "rebuilds": a["rebuilds"],
+        "top_carry": [{"tool": e["tool"], "target": _call(e, root), "tokens": e["tokens"], "ts": e["ts"],
+                       "carry_turns": e["carry_turns"], "usd": e["usd"], "kind": e["kind"]}
+                      for e in sorted(a["events"], key=lambda e: -e["usd"])[:8]],
+    }
+
+
+def _agent_findings(a, row, root):
+    out = []
+
+    def add(rule, level, usd, detail):
+        out.append({"rule": rule, "level": level, "agent": _label(a), "usd": usd, "detail": detail})
+
+    by_cause = defaultdict(list)
+    for r in a["rebuilds"]:
+        by_cause[r["cause"]].append(r)
+    for cause, rs in by_cause.items():
+        idle = ", ".join("%.0f" % r["gap_min"] for r in rs[:6])
+        add("cache_rebuild", "waste", sum(r["usd"] for r in rs),
+            f"re-wrote {sum(r['tokens'] for r in rs) // 1000}k cached tokens in {len(rs)} turn(s): {CAUSES[cause]} "
+            f"(idle {idle} min)")
+    fl = row["flags"]
+    if "reread" in fl:
+        add("reread", "waste", fl["reread"]["usd"],
+            f"{fl['reread']['count']} reads returned content that was already in context")
+    if "oversize" in fl:
+        big = max((e for e in a["events"] if e["kind"] == "oversize"), key=lambda e: e["tokens"])
+        add("oversize", "potential", fl["oversize"]["usd"],
+            f"{fl['oversize']['count']} whole-file reads or command outputs over {OVERSIZE_TOKENS // 1000}k tokens, "
+            f"largest `{_call(big, root)[:90]}` ({big['tokens']:,} tok)")
+    tr = [e for e in a["events"] if e["transcript_read"]]
+    if tr:
+        add("transcript_read", "info", sum(e["usd"] for e in tr),
+            f"read raw .jsonl session transcripts {len(tr)}x; pass a handoff file instead")
+    if a["above_150k_usd"] > 0.01:
+        add("context_bloat", "info", a["above_150k_usd"],
+            f"context reached {a['peak_ctx'] // 1000}k; cost shown is re-reading only the part above 150k")
+    if a["first_ctx"] > BASE_CTX_WARN:
+        add("base_context", "info", a["base_usd"],
+            f"started with {a['first_ctx'] // 1000}k tokens (system prompt, tools, skills, MCP servers, CLAUDE.md, "
+            "task); cost shown is carrying that through the run")
+    n, calls = sum(a["errors"].values()), sum(a["tool_calls"].values())
+    if n >= 5 and n > 0.1 * calls:
+        add("tool_errors", "info", 0.0, f"{n} of {calls} tool calls failed: {a['errors']}")
+    return out
 
 
 def analyze_session(sid, agents, project_dir=None):
     main = agents[0]
     root = main.get("cwd")
+    _mark_cross_agent(agents)
 
-    # cross-agent duplicate reads: a file another agent of this session already read
-    first_reader = {}
+    rows = [_agent_row(a, root) for a in agents]
+    findings = [f for a, row in zip(agents, rows) for f in _agent_findings(a, row, root)]
+
+    readers, sizes = defaultdict(set), defaultdict(int)
     for a in agents:
         for ev in a["events"]:
-            for p in ev.get("paths", [])[:1]:
-                cur = first_reader.get(p)
-                if cur is None or (ev["ts"] or "") < cur[1]:
-                    first_reader[p] = (a["agent_id"], ev["ts"] or "")
-    readers = defaultdict(set)
-    for a in agents:
-        for ev in a["events"]:
-            for p in ev.get("paths", [])[:1]:
+            for p in ev["paths"]:
                 readers[p].add(a["agent_id"])
-                if ev["kind"] is None and first_reader[p][0] != a["agent_id"] and len(agents) > 1:
-                    ev["kind"] = "cross_dup"
-                    ev["avoidable"] = ev["cost"]
-
-    W_tot = sum(a["weighted"] for a in agents)
-    agent_rows = []
-    findings = []
-    for a in agents:
-        kinds = defaultdict(lambda: [0, 0.0])
-        for ev in a["events"]:
-            if ev["kind"]:
-                kinds[ev["kind"]][0] += 1
-                kinds[ev["kind"]][1] += ev["avoidable"]
-        avoid = sum(ev["avoidable"] for ev in a["events"])
-        top_carry = sorted(a["events"], key=lambda e: -e["cost"])[:8]
-        tok = a["tokens"]
-        denom = tok["input"] + tok["cache_write"] + tok["cache_read"]
-        step = max(1, len(a["ctx_series"]) // 60)
-        agent_rows.append({
-            "agent_id": a["agent_id"], "type": a["type"], "description": a["description"],
-            "model": a["model"], "turns": a["turns"], "tokens": tok, "weighted": a["weighted"],
-            "usd": a["usd_total"], "usd_by_kind": a["usd"],
-            "avoidable_usd": a["usd_total"] * (avoid / a["weighted"]) if a["weighted"] else 0,
-            "avoidable": avoid, "first_ctx": a["first_ctx"], "peak_ctx": a["peak_ctx"],
-            "cache_hit": tok["cache_read"] / denom if denom else 0,
-            "ctx_series": a["ctx_series"][::step] + ([a["ctx_series"][-1]] if a["ctx_series"] else []),
-            "compactions": len(a["compactions"]), "tool_calls": a["tool_calls"], "errors": a["errors"],
-            "waste": {k: {"count": v[0], "cost": v[1]} for k, v in kinds.items()},
-            "top_carry": [{"tool": e["tool"], "target": _short(_cmd(e), root), "tokens": e["tokens"],
-                           "carry_turns": e["carry_turns"], "cost": e["cost"], "kind": e["kind"]}
-                          for e in top_carry],
-        })
-        label = f"{a['type']}" + (f" ({a['description']})" if a.get("description") else "")
-        if a["peak_ctx"] > PEAK_CTX_WARN:
-            findings.append({"rule": "context_bloat", "agent": label, "cost": a["weighted"] * 0.3,
-                             "detail": f"context grew {a['first_ctx'] // 1000}k → {a['peak_ctx'] // 1000}k over "
-                                       f"{a['turns']} turns; every turn re-reads all of it"})
-        rr = kinds.get("reread")
-        if rr and rr[0]:
-            findings.append({"rule": "reread", "agent": label, "cost": rr[1],
-                             "detail": f"{rr[0]} re-reads of unchanged files"})
-        ov = kinds.get("oversize")
-        if ov and ov[0]:
-            big = [e for e in a["events"] if e["kind"] == "oversize"]
-            big.sort(key=lambda e: -e["chars"])
-            findings.append({"rule": "oversize", "agent": label, "cost": ov[1],
-                             "detail": f"{ov[0]} whole-file dumps/outputs >4k tokens, e.g. "
-                                       f"`{_short(_cmd(big[0]), root)[:90]}` ({big[0]['tokens']:,} tok)"})
-        tr = [e for e in a["events"] if e.get("transcript_read")]
-        if tr:
-            findings.append({"rule": "transcript_read", "agent": label, "cost": sum(e["cost"] for e in tr),
-                             "detail": f"read raw .jsonl session transcripts {len(tr)}x; pass a handoff file instead"})
-        if a["errors"]:
-            n = sum(a["errors"].values())
-            if n >= 3:
-                findings.append({"rule": "tool_errors", "agent": label, "cost": 0,
-                                 "detail": f"{n} failed tool calls: {a['errors']}"})
-
+            if ev["info"] and len(ev["info"]["whole"]) == 1 == len(ev["paths"]):
+                sizes[ev["paths"][0]] = max(sizes[ev["paths"][0]], ev["tokens"])
     shared = sorted(((p, len(r)) for p, r in readers.items() if len(r) >= 3), key=lambda x: -x[1])
-    if shared:
-        cd = sum(ev["avoidable"] for a in agents for ev in a["events"] if ev["kind"] == "cross_dup")
-        findings.append({"rule": "cross_dup", "agent": "session", "cost": cd,
-                         "detail": f"{len(shared)} files read by ≥3 agents, e.g. "
-                                   + ", ".join(f"{os.path.basename(p)} ({n})" for p, n in shared[:5])})
-    findings.sort(key=lambda f: -f["cost"])
+    dup = sum(ev["potential"] for a in agents for ev in a["events"] if ev["kind"] == "cross_dup")
+    if dup:
+        eg = ", ".join(f"{os.path.basename(p)} ({n} agents)" for p, n in shared[:5])
+        findings.append({"rule": "cross_dup", "level": "potential", "agent": "session", "usd": dup,
+                         "detail": "subagents read lines another agent had already read" + (f", e.g. {eg}" if eg else "")})
+    usd = sum(a["usd_total"] for a in agents)
+    for f in findings:  # kept for workflow totals, hidden when showing one session
+        f["minor"] = 0 < f["usd"] < 0.01 * usd
+    order = {"waste": 0, "potential": 1, "info": 2}
+    findings.sort(key=lambda f: (order[f["level"]], -f["usd"]))
 
-    tot = Counter()
-    daily = defaultdict(Counter)
-    daily_usd = defaultdict(Counter)
-    hourly_usd = Counter()
-    usd_kind = Counter()
-    limit_hits = []
+    tot, usd_kind = Counter(), Counter()
+    daily, daily_usd = defaultdict(Counter), defaultdict(Counter)
     for a in agents:
         tot.update(a["tokens"])
         usd_kind.update(a["usd"])
-        hourly_usd.update(a["hourly_usd"])
-        limit_hits += [dict(h, agent=a["type"]) for h in a["limit_hits"]]
         for d, v in a["daily"].items():
             daily[d].update(v)
         for d, v in a["daily_usd"].items():
             daily_usd[d].update(v)
-    usd_total = sum(usd_kind.values())
-    denom = tot["input"] + tot["cache_write"] + tot["cache_read"]
-    avoid_total = sum(r["avoidable"] for r in agent_rows)
-    # files read per run with size, for cross-run trend (e.g. a growing PATTERNS.md)
-    file_reads = defaultdict(lambda: {"agents": 0, "max_tokens": 0})
-    for p, r in readers.items():
-        file_reads[_short(p, root)]["agents"] = len(r)
-    for a in agents:
-        for ev in a["events"]:
-            if ev.get("whole") and ev.get("paths"):
-                k = _short(ev["paths"][0], root)
-                file_reads[k]["max_tokens"] = max(file_reads[k]["max_tokens"], ev["tokens"])
-
+    prompt = tot["input"] + tot["cache_write"] + tot["cache_read"]
+    log = [t for a in agents for t in a["turn_log"]]
+    waste, potential = sum(r["waste_usd"] for r in rows), sum(r["potential_usd"] for r in rows)
+    calls = sum(sum(a["tool_calls"].values()) for a in agents)
+    ends = [a["end"] for a in agents if a["end"]]
+    starts = [a["start"] for a in agents if a["start"]]
     summary = {
         "id": sid,
         "project": os.path.basename(root) if root else (project_dir or "?"),
@@ -136,192 +177,240 @@ def analyze_session(sid, agents, project_dir=None):
         "title": main.get("title") or (main.get("first_prompt") or "")[:80],
         "prompt": main.get("first_prompt"),
         "workflow": main.get("skill") or "(no skill)",
-        "start": min((a["start"] for a in agents if a["start"]), default=None),
-        "end": max((a["end"] for a in agents if a["end"]), default=None),
+        "start": min(starts, default=None), "end": max(ends, default=None),
         "version": main.get("version"),
-        "n_agents": len(agents),
+        "n_agents": sum(a["agent_id"] != "model-calls" for a in agents),
         "turns": sum(a["turns"] for a in agents),
-        "tokens": dict(tot),
-        "weighted": W_tot,
-        "avoidable": avoid_total,
-        "avoidable_pct": avoid_total / W_tot if W_tot else 0,
-        "usd": usd_total,
-        "usd_by_kind": dict(usd_kind),
-        "avoidable_usd": sum(r["avoidable_usd"] for r in agent_rows),
-        "limit_hits": limit_hits,
-        "hourly_usd": dict(hourly_usd),
-        "daily_usd": {d: dict(v) for d, v in daily_usd.items()},
+        "tokens": {k: tot[k] for k in KINDS},
+        "usd": usd, "usd_by_kind": dict(usd_kind),
+        "waste_usd": waste, "waste_pct": waste / usd if usd else 0,
+        "potential_usd": potential, "potential_pct": potential / usd if usd else 0,
         "peak_ctx": max((a["peak_ctx"] for a in agents), default=0),
-        "cache_hit": tot["cache_read"] / denom if denom else 0,
+        "cache_hit": tot["cache_read"] / prompt if prompt else 0,
         "models": dict(Counter(a["model"] for a in agents if a["model"])),
-        "n_findings": len(findings),
+        "unknown_models": sorted({m for a in agents for m in a["unknown_models"]}),
+        "prompts": main["prompts"], "interrupts": main["interrupts"],
+        "tool_calls": calls, "tool_errors": sum(sum(a["errors"].values()) for a in agents),
+        "limit_hits": [dict(h, agent=a["type"]) for a in agents for h in a["limit_hits"]],
         "daily": {d: dict(v) for d, v in daily.items()},
+        "daily_usd": {d: dict(v) for d, v in daily_usd.items()},
+        "check": _check(main["cost_states"], log),
     }
-    detail = {"summary": summary, "agents": agent_rows, "findings": findings[:25],
-              "shared_files": [{"path": _short(p, root), "agents": n} for p, n in shared[:30]],
-              "file_reads": dict(file_reads)}
+    detail = {
+        "summary": summary, "agents": rows, "findings": findings,
+        "shared_files": [{"path": _short(p, root), "agents": n} for p, n in shared[:30]],
+        "file_sizes": {_short(p, root): {"tokens": n, "agents": len(readers[p])} for p, n in sizes.items()},
+        "turn_log": log,
+    }
     return summary, detail
 
 
+def _check(states, log):
+    """Compare our price with what Claude Code itself recorded for the same stretch of time."""
+    last = {}
+    for s in states:  # totals are cumulative per process; keep the last one of each
+        last[s["start"]] = s
+    out = {"reported": 0.0, "ours": 0.0}
+    for s in last.values():
+        if s["at"] and s["usd"]:
+            out["reported"] += s["usd"]
+            out["ours"] += sum(u for _, t, u in log if t and s["start"] - 1 <= t <= s["at"] + 1)
+    return out if out["reported"] else None
+
+
 # ---------------------------------------------------------------- workflows
-def workflow_report(details, workflow, last_n=12):
-    runs = [d for d in details if d["summary"]["workflow"] == workflow and d["summary"]["weighted"] > 0]
-    runs.sort(key=lambda d: d["summary"]["start"] or "")
-    trend = [{"id": d["summary"]["id"], "start": d["summary"]["start"], "title": d["summary"]["title"],
-              "weighted": d["summary"]["weighted"], "avoidable_pct": d["summary"]["avoidable_pct"],
-              "usd": d["summary"].get("usd", 0),
-              "n_agents": d["summary"]["n_agents"], "peak_ctx": d["summary"]["peak_ctx"]} for d in runs]
+def _runs(details, workflow):
+    runs = [d for d in details if d["summary"]["workflow"] == workflow and d["summary"]["usd"] > 0]
+    return sorted(runs, key=lambda d: d["summary"]["start"] or "")
+
+
+def workflow_report(details, workflow, last_n=12, marks=()):
+    runs = _runs(details, workflow)
+    keys = ("id", "start", "title", "usd", "waste_usd", "waste_pct", "potential_pct", "n_agents", "peak_ctx", "turns")
     recent = runs[-last_n:]
-    sugg = suggestions(recent) if recent else []
     by_type = defaultdict(list)
     for d in recent:
         for a in d["agents"]:
             by_type[a["type"]].append(a)
     agent_types = []
     for t, rows in by_type.items():
-        n = len(rows)
+        n, usd = len(rows), sum(r["usd"] for r in rows)
         agent_types.append({
-            "type": t, "runs": n,
-            "avg_weighted": sum(r["weighted"] for r in rows) / n,
-            "avg_usd": sum(r.get("usd", 0) for r in rows) / n,
+            "type": t, "runs": n, "usd": usd, "avg_usd": usd / n,
             "avg_turns": sum(r["turns"] for r in rows) / n,
             "avg_peak": sum(r["peak_ctx"] for r in rows) / n,
-            "avoidable_pct": (sum(r["avoidable"] for r in rows) / max(1, sum(r["weighted"] for r in rows))),
+            "waste_pct": sum(r["waste_usd"] for r in rows) / usd if usd else 0,
             "models": dict(Counter(r["model"] for r in rows)),
         })
-    agent_types.sort(key=lambda x: -x["avg_weighted"] * x["runs"])
-    return {"workflow": workflow, "runs": len(runs), "trend": trend, "agent_types": agent_types,
-            "suggestions": sugg}
+    agent_types.sort(key=lambda x: -x["usd"])
+    mark = next((m for m in reversed(marks) if m.get("workflow") in (None, workflow)), None)
+    return {"workflow": workflow, "runs": len(runs),
+            "trend": [{k: d["summary"][k] for k in keys} for d in runs],
+            "agent_types": agent_types, "suggestions": suggestions(recent) if recent else [],
+            "compare": dict(compare(details, workflow, mark["t"]), mark=mark) if mark else None}
+
+
+METRICS = [  # key, label, how to read a rise
+    ("usd", "Cost per run", "cost"), ("usd_per_turn", "Cost per turn", "cost"), ("waste_pct", "Measured waste", "cost"),
+    ("turns", "Turns", "cost"), ("peak_ctx", "Peak context", "cost"),
+    ("prompts", "User prompts", "quality"), ("interrupts", "Interrupted or rejected", "quality"),
+    ("error_rate", "Failed tool calls", "quality"),
+]
+
+
+def compare(details, workflow, split):
+    """Medians of a workflow's runs that started before and after the time `split`."""
+    sides = {"before": [], "after": []}
+    for d in _runs(details, workflow):
+        s = d["summary"]
+        sides["after" if (epoch(s["start"]) or 0) >= split else "before"].append(
+            {**s, "usd_per_turn": s["usd"] / max(1, s["turns"]), "error_rate": s["tool_errors"] / max(1, s["tool_calls"])})
+    n = {k: len(v) for k, v in sides.items()}
+    rows = []
+    for key, label, kind in METRICS:
+        b, a = (median(r[key] for r in sides[k]) if sides[k] else None for k in ("before", "after"))
+        rows.append({"key": key, "label": label, "kind": kind, "before": b, "after": a,
+                     "change": (a - b) / b if a is not None and b else None})
+    return {"n": n, "rows": rows, "enough": min(n.values()) >= 5}
 
 
 def suggestions(runs):
-    """Rank concrete config changes from recurring waste across runs of one workflow."""
-    out = []
-    n = len(runs)
-    tot_w = sum(d["summary"]["weighted"] for d in runs) or 1
+    """Concrete config changes, ranked by what recurring spending they address across recent runs."""
+    out, n = [], len(runs)
+    total = sum(d["summary"]["usd"] for d in runs) or 1
 
-    def share(rule):
-        return sum(f["cost"] for d in runs for f in d["findings"] if f["rule"] == rule) / tot_w
+    def spent(rule):
+        return sum(f["usd"] for d in runs for f in d["findings"] if f["rule"] == rule)
 
-    # 1. files every agent reads -> shared context pack
-    hot = Counter()
+    def add(id_, title, usd, basis, risk, why, evidence, action):
+        out.append({"id": id_, "title": title, "impact": usd / total, "usd": usd, "basis": basis, "risk": risk,
+                    "why": why, "evidence": evidence, "action": action})
+
+    # 1. cache rebuilds, by what caused them
+    causes = defaultdict(list)
     for d in runs:
-        for f in d["shared_files"]:
-            hot[f["path"]] += 1
-    common = [p for p, c in hot.most_common(15) if c >= max(1, n // 2)]
-    s = share("cross_dup")
-    if common and s > 0.02:
-        out.append({
-            "id": "context_pack", "title": "Hand subagents a shared context pack",
-            "impact": s, "risk": "low",
-            "why": f"In {n} recent runs, these files were re-read by 3+ agents in the same session.",
-            "evidence": common[:10],
-            "action": "Have the orchestrator write one context-pack.md (relevant excerpts with line ranges, "
-                      "sibling-file pointers, contracts) once, and tell every subagent to read it before "
-                      "exploring; subagents fetch only what the pack lacks.",
-        })
+        for a in d["agents"]:
+            for r in a["rebuilds"]:
+                causes[r["cause"]].append((a["type"], r))
 
-    # 2. big files read whole, and files that grow run over run
+    def rows_for(*names):
+        rows = [x for c in names for x in causes.get(c, [])]
+        by = defaultdict(list)
+        for t, r in rows:
+            by[t].append(r)
+        ev = [f"{t}: {len(rs)}x, {sum(r['tokens'] for r in rs) // len(rs) // 1000}k tokens each on average, "
+              f"${sum(r['usd'] for r in rs):.2f}" for t, rs in sorted(by.items(), key=lambda x: -sum(r["usd"] for r in x[1]))]
+        return sum(r["usd"] for _, r in rows), ev
+
+    usd, ev = rows_for("agent_resumed", "agent_idle")
+    if usd / total > 0.01:
+        add("idle_agents", "Don't wake large subagents after a break", usd, "measured", "medium",
+            "Subagent caches live 5 minutes. Messaging one that has been idle longer re-writes its entire context at "
+            "the cache-write price, 25x the cached price on Opus 5.5 and 5.6.", ev,
+            "When an agent finishes a phase, have it write a short handoff file (decisions, files touched, open points). "
+            "For the next round, start a fresh agent from that file unless the old one finished under 5 minutes ago or "
+            "has a small context. A fresh agent pays for its own start-up, so the saving is less than the full amount. "
+            "Check that review findings don't get worse.")
+    usd, ev = rows_for("user_away", "slow_tool")
+    if usd / total > 0.01:
+        add("long_pauses", "Hand off before long pauses", usd, "measured", "low",
+            "The main conversation's cache expires after an hour idle; the next message re-writes all of it.", ev,
+            "Before leaving a large session, run /compact or have the orchestrator write its state to a file and "
+            "continue in a new session. Run very slow commands in the background.")
+    usd, ev = rows_for("limit_pause")
+    if usd / total > 0.01:
+        add("limit_pauses", "Plan large runs around the usage limit", usd, "measured", "none",
+            "Runs that hit the limit resumed with cold caches, for every agent that was open.", ev,
+            "Check the 5-hour window before starting a large run, and let agents write handoff files so work can resume "
+            "in fresh contexts.")
+    usd, ev = rows_for("model_switch", "prefix_changed")
+    if usd / total > 0.01:
+        add("stable_prefix", "Keep model and tools fixed within a session", usd, "measured", "none",
+            "Changing the model or the tool set mid-session voids the cache.", ev,
+            "Pick the model and MCP servers before starting; switch right after /compact or /clear.")
+
+    # 2. files several agents read
+    hot = Counter(f["path"] for d in runs for f in d["shared_files"])
+    common = [p for p, c in hot.most_common(10) if c >= max(1, n / 2)]
+    if common and spent("cross_dup") / total > 0.01:
+        add("context_pack", "Give subagents a shared context pack", spent("cross_dup"), "upper bound", "low",
+            f"In at least half of the last {n} runs, three or more agents read these files.", common,
+            "Have the orchestrator write one context-pack.md with the relevant excerpts and line ranges, and tell every "
+            "subagent to read it before exploring. Agents still pay to read the pack, so only trimmed content saves money.")
+
+    # 3. big files read whole, and files that grow run over run
     sizes = defaultdict(list)
     for d in runs:
-        for p, v in d["file_reads"].items():
-            if v["max_tokens"]:
-                sizes[p].append((d["summary"]["start"] or "", v["max_tokens"], v["agents"]))
+        for p, v in d["file_sizes"].items():
+            sizes[p].append((d["summary"]["start"] or "", v["tokens"], v["agents"]))
     big = []
     for p, rows in sizes.items():
         rows.sort()
         avg = sum(r[1] for r in rows) / len(rows)
-        growth = rows[-1][1] - rows[0][1] if len(rows) > 1 else 0
-        if avg > 3000 and len(rows) >= max(1, n // 2):
-            big.append((p, int(avg), growth, max(r[2] for r in rows)))
-    big.sort(key=lambda x: -x[1] * x[3])
-    if big:
-        growing = [b for b in big if b[2] > 500]
-        out.append({
-            "id": "split_big_files", "title": "Stop reading large files whole",
-            "impact": share("oversize") or 0.02, "risk": "low",
-            "why": "These files are read whole in most runs (avg tokens, max agents per run)"
-                   + ("; some grow run over run, so cost rises every time the workflow 'learns'." if growing else "."),
-            "evidence": [f"{p}: ~{a:,} tok, up to {k} agents" + (f", +{g:,} tok since first run" if g > 500 else "")
-                         for p, a, g, k in big[:8]],
-            "action": "Split memory/guideline files by topic with a short index and read only matching sections; "
-                      "cap growing memory files (merge or retire entries on each update); in agent prompts, prefer "
-                      "`grep -n` then line ranges over `cat`.",
-        })
+        if avg > 4000 and len(rows) >= max(1, n / 2):
+            big.append((avg * max(r[2] for r in rows), p, int(avg), rows[-1][1] - rows[0][1], max(r[2] for r in rows)))
+    big.sort(reverse=True)
+    if big and spent("oversize") / total > 0.005:
+        grows = any(b[3] > 500 for b in big)
+        add("split_big_files", "Stop reading large files whole", spent("oversize"), "upper bound", "low",
+            "These files are read whole in at least half of the runs"
+            + (", and some grow from run to run, so every run costs more than the last." if grows else "."),
+            [f"{p}: ~{avg:,} tokens, up to {k} agents" + (f", +{g:,} tokens since the first run" if g > 500 else "")
+             for _, p, avg, g, k in big[:8]],
+            "Split guideline and memory files by topic behind a short index, and read only the matching section. Cap "
+            "files that grow: merge or retire entries on each update.")
 
-    # 3. long-lived agents with bloated context
-    bloat = Counter()
-    for d in runs:
-        for t in {a["type"] for a in d["agents"] if a["peak_ctx"] > PEAK_CTX_WARN}:
-            bloat[t] += 1
-    if bloat:
-        out.append({
-            "id": "split_phases", "title": "Restart long-lived agents between phases",
-            "impact": share("context_bloat") * 0.5, "risk": "medium",
-            "why": "These agent types often exceed 150k context; each later turn re-pays everything read earlier.",
-            "evidence": [f"{t}: over 150k in {c}/{n} runs" for t, c in bloat.most_common()],
-            "action": "End the phase with a written handoff (analysis.md / decisions.md) and start a fresh agent "
-                      "for the next phase instead of continuing the same one. A/B test: watch critic findings.",
-        })
-
-    # 4. re-reads within an agent
-    s = share("reread")
-    if s > 0.01:
-        out.append({
-            "id": "no_rereads", "title": "Avoid re-reading unchanged files",
-            "impact": s, "risk": "low",
-            "why": "Agents re-read files they had not edited and that were still in context.",
-            "evidence": [], "action": "Enable the cctune live hook in advise mode; it nudges the agent on a re-read.",
-        })
+    # 4. very long contexts
+    usd = spent("context_bloat")
+    if usd / total > 0.01:
+        cnt = Counter(t for d in runs for t in {a["type"] for a in d["agents"] if a["peak_ctx"] > PEAK_CTX_WARN})
+        add("split_phases", "Restart long-lived agents between phases", usd, "upper bound", "medium",
+            "Every turn re-reads the whole context. This counts only the part above 150k tokens.",
+            [f"{t}: over 150k in {c}/{n} runs" for t, c in cnt.most_common()],
+            "End a phase with a written handoff and start a fresh agent for the next one. Watch review findings.")
 
     # 5. raw transcript reads
-    if share("transcript_read") > 0:
-        out.append({
-            "id": "handoff_files", "title": "Pass handoff files, not raw transcripts",
-            "impact": share("transcript_read"), "risk": "none",
-            "why": "Some agents read .jsonl session transcripts, which are mostly JSON noise.",
-            "evidence": [], "action": "Have the orchestrator write task/issue/review text to a scratch file and pass its path.",
-        })
+    if spent("transcript_read") > 0:
+        add("handoff_files", "Pass handoff files, not raw transcripts", spent("transcript_read"), "upper bound", "none",
+            "Some agents read .jsonl session transcripts, which are mostly JSON metadata.", [],
+            "Have the orchestrator write the task, issue or review text to a file and pass its path.")
 
-    # 6. single-model pipelines: candidates for routing experiments
-    types = defaultdict(lambda: [0, 0.0, Counter()])
+    # 6. checker roles on the largest model
+    types = defaultdict(lambda: [0.0, Counter()])
     for d in runs:
         for a in d["agents"]:
-            if a["type"] != "main":
-                types[a["type"]][0] += 1
-                types[a["type"]][1] += a["weighted"]
-                types[a["type"]][2][a["model"]] += 1
-    cands = [(t, v[1] / tot_w) for t, v in types.items()
-             if v[2] and all("opus" in (m or "") or "fable" in (m or "") for m in v[2])
-             and any(k in t for k in ("test", "gap", "check", "explore", "retro", "lint"))
-             and v[1] / tot_w >= 0.01]
+            if a["type"] not in ("main", "(compaction)"):
+                types[a["type"]][0] += a["usd"]
+                types[a["type"]][1][a["model"]] += 1
+    cands = [(u, t) for t, (u, models) in types.items()
+             if u / total >= 0.01 and all("opus" in (m or "") or "fable" in (m or "") for m in models)
+             and any(k in t for k in ("test", "gap", "check", "explore", "retro", "lint"))]
     if cands:
-        cands.sort(key=lambda x: -x[1])
-        out.append({
-            "id": "model_routing", "title": "Try a smaller model for verification-style agents",
-            "impact": sum(c[1] for c in cands) * 0.5, "risk": "unknown — measure",
-            "why": "Every agent runs on the largest model. Checker and tester roles are routing candidates.",
-            "evidence": [f"{t}: {sh:.0%} of workflow cost" for t, sh in cands],
-            "action": "Set `model: sonnet` in one agent's frontmatter for a few runs; keep it only if its findings "
-                      "and test outcomes match the baseline (compare in this dashboard).",
-        })
+        cands.sort(reverse=True)
+        add("model_routing", "Try a smaller model for checker roles", sum(u for u, _ in cands) * 0.5,
+            "assumes half the token price and equal token use", "unknown: measure",
+            "These roles run on the largest model and mostly verify work.",
+            [f"{t}: {u / total:.0%} of workflow cost" for u, t in cands],
+            "Set `model: sonnet` for one of them for a few runs and keep it only if its findings match the baseline.")
     out.sort(key=lambda x: -x["impact"])
     return out
 
 
-def improve_prompt(report, files_hint=""):
+def improve_prompt(report):
     """Markdown prompt to hand to Claude Code to apply the suggestions."""
     lines = [f"# Token tuning for workflow `{report['workflow']}`", "",
-             f"cctune analyzed the last runs of this workflow ({report['runs']} total). "
-             "Apply the changes below to the workflow's skill and agent definition files"
-             + (f" ({files_hint})" if files_hint else "") + ". Rules:", "",
-             "- Never weaken a quality gate, guideline, test or review step. The goal is the same outcome for fewer tokens.",
-             "- Make each change small and explain it in a comment at the top of the diff summary.",
-             "- Skip any suggestion that would remove information an agent needs to decide correctly.", ""]
+             f"cctune analyzed the recent runs of this workflow ({report['runs']} in total). "
+             "Apply the changes below to the workflow's skill and agent definition files. Rules:", "",
+             "- Never weaken a quality gate, guideline, test or review step. The goal is the same outcome for less.",
+             "- Keep each change small and explain it.",
+             "- Skip any suggestion that would remove information an agent needs to decide correctly.",
+             "- Amounts marked \"upper bound\" are what the pattern costs today, not a promised saving. "
+             "Suggestions can overlap, so don't add them up.", ""]
     for i, s in enumerate(report["suggestions"], 1):
-        imp = f"{s['impact']:.0%}" if s["impact"] >= 0.005 else "<1%"
-        lines += [f"## {i}. {s['title']}  (est. {imp} of cost, risk: {s['risk']})", "",
-                  s["why"], ""]
+        lines += [f"## {i}. {s['title']}", "",
+                  f"Costs ${s['usd']:.2f} ({s['impact']:.1%} of these runs; {s['basis']}). Risk: {s['risk']}.", "", s["why"], ""]
         lines += [f"- {e}" for e in s["evidence"]]
         lines += ["", f"**Change:** {s['action']}", ""]
+    if not report["suggestions"]:
+        lines.append("Nothing stands out in the recent runs.")
     return "\n".join(lines)

@@ -53,12 +53,20 @@ def record(data):
             last = json.load(f)
     except (OSError, ValueError):
         last = {}
-    key = {k: row.get(k) for k in ("five_hour", "seven_day", "spend_limit")}
-    if key != last.get("key") or row["t"] - last.get("t", 0) >= 300:
+    # Idle sessions keep reporting old numbers. Usage only rises within a window, so a sample is
+    # news only if a window rose or reset, or if nothing was logged for a while.
+    peaks = last.get("peaks") or {}
+    news = row["t"] - last.get("t", 0) >= 300
+    for k in ("five_hour", "seven_day", "spend_limit"):
+        w, p = row.get(k), peaks.get(k)
+        if w and (not p or (w["resets_at"] or 0) > (p["resets_at"] or 0) or
+                  (w["resets_at"] == p["resets_at"] and w["pct"] > p["pct"])):
+            peaks[k], news = {"pct": w["pct"], "resets_at": w["resets_at"]}, True
+    if news:
         with open(SAMPLES, "a") as f:
             f.write(json.dumps(row) + "\n")
         with open(LAST, "w") as f:
-            json.dump({"key": key, "t": row["t"]}, f)
+            json.dump({"peaks": peaks, "t": row["t"]}, f)
     return row
 
 

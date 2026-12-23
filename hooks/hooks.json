@@ -3,13 +3,13 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Read|Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Read|Bash|SendMessage",
         "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/cctune/hook.py\"", "timeout": 5 }]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "Read|Bash",
+        "matcher": "Read|Bash|SendMessage",
         "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/cctune/hook.py\"", "timeout": 5 }]
       }
     ],

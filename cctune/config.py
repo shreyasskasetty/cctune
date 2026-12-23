@@ -8,21 +8,34 @@ CONFIG_PATH = os.path.join(HOME, "config.json")
 PROJECTS_ROOT = os.environ.get("CCTUNE_PROJECTS", os.path.expanduser("~/.claude/projects"))
 
 DEFAULTS = {
-    # Relative price of each token kind, input = 1.0. Defaults match the usual
-    # Anthropic ratios (5m cache write 1.25x, cache read 0.1x, output 5x).
-    # Relative weights used only for the waste heuristics (dollars come from pricing.py).
-    # Calibrated to Opus 5.5 with Claude Code's 1-hour cache writes.
-    "weights": {"input": 1.0, "cache_write": 2.0, "cache_read": 0.05, "output": 5.0},
     # Your plan, for "API value vs what you pay": e.g. {"name": "Max", "usd_per_month": 100}
     "subscription": None,
     # Live hook mode: off | shadow (log only) | advise (inject hints) | enforce (deny once)
     "mode": "shadow",
-    "large_read_lines": 400,
-    "big_output_chars": 20000,
+    "large_read_tokens": 6000,   # a whole-file read above this is flagged
+    "big_output_tokens": 8000,   # same for other command output
+    "resume_idle_minutes": 5,    # subagent caches expire after 5 minutes
+    "resume_min_tokens": 80000,  # waking an idle subagent with less context than this is fine
 }
 
 
+_cached = (None, None)
+
+
 def load():
+    """Current config. Re-read only when the file changes: pricing calls this per API response."""
+    global _cached
+    try:
+        st = os.stat(CONFIG_PATH)
+        key = (CONFIG_PATH, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (CONFIG_PATH, None, None)
+    if _cached[0] != key:
+        _cached = (key, _read())
+    return json.loads(json.dumps(_cached[1]))
+
+
+def _read():
     cfg = json.loads(json.dumps(DEFAULTS))
     try:
         with open(CONFIG_PATH) as f:
@@ -42,6 +55,3 @@ def save(cfg):
     with open(CONFIG_PATH, "w") as f:
         json.dump(cfg, f, indent=2)
 
-
-def weights():
-    return load()["weights"]

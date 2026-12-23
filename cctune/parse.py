@@ -1,10 +1,10 @@
 """Parse Claude Code session transcripts (~/.claude/projects/**/*.jsonl).
 
-A session is one top-level ``<id>.jsonl`` plus any subagent transcripts in
-``<id>/subagents/agent-*.jsonl`` (with a sibling ``.meta.json``).
+A session is one top-level ``<id>.jsonl`` plus subagent transcripts in
+``<id>/subagents/agent-*.jsonl`` (with a sibling ``.meta.json``), and the calls
+Claude Code made to compact the conversation in ``subagents/model-calls/``.
 
-Everything here is a heuristic over the transcript format; unknown records are
-skipped, never fatal.
+The transcript format is undocumented; unknown records are skipped, never fatal.
 """
 
 import json
@@ -12,27 +12,25 @@ import os
 import re
 from collections import Counter, defaultdict
 from datetime import datetime
+from statistics import median
 
-from .config import weights
-from .pricing import turn_cost
+from .pricing import price_turn, rates
+from .reads import CHARS_PER_TOKEN, classify
 
-CHARS_PER_TOKEN = 4  # rough; good enough for attribution
-OVERSIZE_CHARS = 16_000  # ~4k tokens: past this a whole-file dump is "oversize"
+KINDS = ("input", "cache_write", "cache_read", "output")
+OVERSIZE_TOKENS = 6000     # past this, a whole-file dump or command output is "oversize"
+REBUILD_MIN_TOKENS = 10_000
+DUP_MIN = 0.5              # share of a read's lines already in context before it counts as a re-read
 
-READ_CMD = re.compile(r"(?:^|[;&|(]\s*|\s)(cat|sed|head|tail|nl|less|bat)\s")
-PATH_RE = re.compile(
-    r"(?<![\w$])((?:~|/|\.{1,2}/)?[\w.\-/]*[\w\-]\.(?:java|py|md|txt|json|jsonl|xml|"
-    r"yaml|yml|toml|js|mjs|ts|tsx|jsx|go|rs|kt|scala|sh|gradle|properties|cfg|ini|"
-    r"sql|html|css|c|h|cc|cpp|hpp|rb|swift|proto))\b"
-)
 COMMAND_RE = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
+LINE_NO = re.compile(r"^\s*\d+(?:\t|→|:|-)")
 BUILTIN_COMMANDS = {
-    "clear", "compact", "config", "context", "cost", "help", "init", "login",
-    "logout", "model", "permissions", "resume", "status", "remote-control",
-    "fast", "memory", "mcp", "agents", "hooks", "doctor", "exit", "plugin",
-    "usage", "add-dir", "ide", "theme", "vim", "rewind", "export", "bug",
+    "add-dir", "agents", "btw", "bug", "clear", "compact", "config", "context", "copy", "cost", "doctor",
+    "effort", "exit", "export", "fast", "feedback", "help", "hooks", "ide", "init", "login", "logout", "mcp",
+    "memory", "model", "output-style", "permissions", "plan", "plugin", "quit", "release-notes", "reload-plugins",
+    "remote-control", "rename", "resume", "rewind", "skills", "stats", "status", "statusline", "tasks",
+    "terminal-setup", "theme", "upgrade", "usage", "vim",
 }
-EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 
 def _records(path):
@@ -40,297 +38,403 @@ def _records(path):
         with open(path, errors="replace") as f:
             for line in f:
                 try:
-                    yield json.loads(line)
+                    r = json.loads(line)
                 except ValueError:
                     continue
+                if isinstance(r, dict):
+                    yield r
     except OSError:
         return
 
 
-def _content_text(content):
+def _result_text(content):
+    """(text, has_image) of a tool_result."""
     if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for c in content:
-            if isinstance(c, dict):
-                if c.get("type") == "text":
-                    parts.append(c.get("text", ""))
-                elif c.get("type") == "image":
-                    parts.append("[image]")
-                else:
-                    parts.append(json.dumps(c))
-            else:
-                parts.append(str(c))
-        return "\n".join(parts)
-    return json.dumps(content) if content is not None else ""
+        return content, False
+    parts, image = [], False
+    for c in content if isinstance(content, list) else []:
+        if isinstance(c, dict) and c.get("type") == "image":
+            image = True
+        elif isinstance(c, dict):
+            parts.append(c.get("text") if c.get("type") == "text" else json.dumps(c))
+        else:
+            parts.append(str(c))
+    return "\n".join(p or "" for p in parts), image
 
 
-def _local_day(ts):
+def epoch(ts):
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
     except (ValueError, AttributeError):
         return None
 
 
-def _norm(p, cwd):
-    p = os.path.expanduser(p)
-    if not os.path.isabs(p) and cwd:
-        p = os.path.join(cwd, p)
-    return os.path.normpath(p)
+def _local_day(ts):
+    t = epoch(ts)
+    return datetime.fromtimestamp(t).strftime("%Y-%m-%d") if t else None
 
 
-def read_targets(tool, inp, cwd):
-    """Return (paths, signature, whole_file) for a read-like tool call, else None."""
-    if tool == "Read":
-        p = inp.get("file_path")
-        if not p:
-            return None
-        whole = inp.get("offset") is None and inp.get("limit") is None
-        sig = f"Read|{_norm(p, cwd)}|{inp.get('offset')}|{inp.get('limit')}"
-        return [_norm(p, cwd)], sig, whole
-    if tool == "Bash":
-        cmd = inp.get("command") or ""
-        if not READ_CMD.search(cmd):
-            return None
-        # `cd X && cat y` -> resolve relative to X
-        m = re.match(r"\s*cd\s+([^\s;&|]+)\s*(?:&&|;)", cmd)
-        base = _norm(m.group(1), cwd) if m else cwd
-        paths = []
-        for p in PATH_RE.findall(cmd):
-            n = _norm(p, base)
-            if n not in paths:
-                paths.append(n)
-        if not paths:
-            return None
-        whole = bool(re.search(r"(?:^|[;&|]\s*|\s)cat\s", cmd)) and not re.search(r"\|\s*(head|grep|sed|tail|wc)", cmd)
-        return paths, "Bash|" + cmd.strip(), whole
-    return None
+def _lines(text):
+    """{hash of line: chars} for lines long enough to identify content, line numbers removed."""
+    out = {}
+    for line in text.split("\n"):
+        s = LINE_NO.sub("", line).strip()
+        if len(s) >= 8:
+            out[hash(s)] = len(s)
+    return out
 
 
-def parse_agent(path, agent_id="main", meta=None, cwd_hint=None):
+def overlap(lines, seen):
+    """Share of `lines` (by characters) that is already in `seen`."""
+    total = sum(lines.values())
+    return sum(n for h, n in lines.items() if h in seen) / total if total else 0.0
+
+
+def _ctx(u):
+    return sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+
+
+def _turn(mid, model, usage, ts, inherited=False):
+    usd, wp, rp = price_turn(model, usage)
+    tr = {"id": mid, "model": model, "ts": ts, "end": ts, "ctx": _ctx(usage), "cr": usage.get("cache_read_input_tokens") or 0,
+          "out": usage.get("output_tokens") or 0, "wp": wp, "rp": rp, "inherited": inherited,
+          "ttl": 60 if (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") else 5,
+          "cw": usage.get("cache_creation_input_tokens") or 0,
+          "input": usage.get("input_tokens") or 0, "usd": usd}
+    if inherited:  # copied from the session this one continues: already counted there
+        tr["usd"] = dict.fromkeys(KINDS, 0.0)
+        tr["wp"] = tr["rp"] = 0.0
+    return tr
+
+
+def _tokens(tr):
+    if tr["inherited"]:
+        return dict.fromkeys(KINDS, 0)
+    return {"input": tr["input"], "cache_write": tr["cw"], "cache_read": tr["cr"], "output": tr["out"]}
+
+
+def _totals(turns):
+    tot, usd = Counter(dict.fromkeys(KINDS, 0)), Counter(dict.fromkeys(KINDS, 0.0))
+    daily, daily_usd = defaultdict(Counter), defaultdict(Counter)
+    log, unknown = [], set()
+    for tr in turns:
+        tok = _tokens(tr)
+        tot.update(tok)
+        usd.update(tr["usd"])
+        d = _local_day(tr["ts"])
+        if d and not tr["inherited"]:
+            daily[d].update(tok)
+            daily_usd[d].update(tr["usd"])
+        if tr["model"] and tr["model"] != "<synthetic>" and rates(tr["model"])[1] is None:
+            unknown.add(tr["model"])
+        if not tr["inherited"]:
+            log.append([tr["id"], epoch(tr["ts"]), sum(tr["usd"].values())])
+    return {"tokens": dict(tot), "usd": dict(usd), "usd_total": sum(usd.values()),
+            "daily": {d: dict(v) for d, v in daily.items()}, "daily_usd": {d: dict(v) for d, v in daily_usd.items()},
+            "turn_log": log, "unknown_models": sorted(unknown)}
+
+
+def parse_agent(path, agent_id="main", meta=None, cwd_hint=None, skip_ids=()):
     meta = meta or {}
-    msgs = {}  # message id -> turn dict
-    turn_order = []
-    calls = {}  # tool_use_id -> (name, input, turn)
-    events = []
-    compactions = []
-    cwd = cwd_hint
-    tool_calls = Counter()
-    errors = Counter()
-    edits = defaultdict(list)  # path -> [turn]
+    turns, by_id, calls = [], {}, {}
+    ops = []          # ("write", path) / ("run", command) / ("result", event), in transcript order
+    boundaries = []   # number of turns when the context was cut (compaction or context editing)
+    n_compactions = 0
+    between = defaultdict(set)  # turn count -> what happened before the next turn
+    tool_calls, errors = Counter(), Counter()
+    limit_hits, cost_states, commands = [], [], []
+    cwd, title, version, first_prompt = cwd_hint, None, None, None
     first_ts = last_ts = None
-    commands = []
-    first_prompt = None
-    title = None
-    attribution = Counter()
-    version = None
-    limit_hits = []
+    prompts = interrupts = 0
 
     for r in _records(path):
-        ts = r.get("timestamp")
+        ts, t = r.get("timestamp"), r.get("type")
         if ts:
-            first_ts = first_ts or ts
-            last_ts = ts
-        if r.get("cwd") and not cwd:
-            cwd = r["cwd"]
+            first_ts, last_ts = first_ts or ts, ts
+        cwd = cwd or r.get("cwd")
         version = r.get("version") or version
-        t = r.get("type")
+        m = r.get("message") if isinstance(r.get("message"), dict) else {}
         if t == "ai-title":
             title = r.get("aiTitle") or title
-            continue
-        if t == "system" and r.get("subtype") == "compact_boundary":
-            compactions.append(len(turn_order))
-            continue
-        m = r.get("message") or {}
-        if t == "assistant" and r.get("isApiErrorMessage"):
+        elif t == "cost-state":
+            cost_states.append({"start": (r.get("startTime") or 0) / 1000, "at": epoch(last_ts),
+                                "usd": r.get("totalCostUSD") or 0})
+        elif t == "system" and r.get("subtype") == "compact_boundary":
+            boundaries.append(len(turns))
+            n_compactions += 1
+        elif t == "assistant" and r.get("isApiErrorMessage"):
             q = r.get("quotaLimits") or (r.get("apiErrorParams") or {}).get("rate_limit_info")
             if q or r.get("error") == "rate_limit":
                 q = q or {}
+                between[len(turns)].add("limit")
                 limit_hits.append({"ts": ts, "type": q.get("rateLimitType"), "resets_at": q.get("resetsAt"),
                                    "status": q.get("status"), "overage": q.get("overageStatus"),
                                    "error": r.get("apiError") or r.get("error")})
-            continue
-        if t == "assistant":
-            if r.get("attributionSkill"):
-                attribution[r["attributionSkill"]] += 1
-            mid = m.get("id") or r.get("uuid")
-            u = m.get("usage")
-            if mid not in msgs:
-                if not u:
-                    continue
-                msgs[mid] = {"idx": len(turn_order) + 1, "ts": ts, "model": m.get("model")}
-                turn_order.append(mid)
-            if u:  # keep the last (final) usage of a streamed message
-                msgs[mid].update(
-                    input=u.get("input_tokens", 0) or 0,
-                    cache_write=u.get("cache_creation_input_tokens", 0) or 0,
-                    cache_read=u.get("cache_read_input_tokens", 0) or 0,
-                    output=u.get("output_tokens", 0) or 0,
-                    usd=turn_cost(msgs[mid].get("model"), u, u.get("speed")),
-                )
+        elif t == "assistant":
+            mid, u = m.get("id") or r.get("uuid"), m.get("usage")
+            if u:  # one response spans several records; the last one has the final usage
+                tr = _turn(mid, m.get("model"), u, ts, mid in skip_ids)
+                if mid in by_id:
+                    tr["ts"] = by_id[mid]["ts"]
+                    by_id[mid].update(tr)
+                else:
+                    by_id[mid] = tr
+                    turns.append(tr)
+            elif mid not in by_id:
+                continue
             for c in m.get("content") or []:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
-                    name, inp = c.get("name"), c.get("input") or {}
+                    name, inp = c.get("name"), c.get("input") if isinstance(c.get("input"), dict) else {}
                     tool_calls[name] += 1
-                    calls[c.get("id")] = (name, inp, msgs[mid]["idx"])
-                    if name in EDIT_TOOLS:
-                        p = inp.get("file_path") or inp.get("notebook_path")
-                        if p:
-                            edits[_norm(p, cwd)].append(msgs[mid]["idx"])
+                    info = classify(name, inp, r.get("cwd") or cwd)
+                    calls[c.get("id")] = (name, inp, info, ts)
+                    ops += [("write", p) for p in (info or {}).get("writes", [])]
+                    if name == "Bash" and not (info and info["pure"]):
+                        ops.append(("run", inp.get("command") or ""))
         elif t == "user":
             content = m.get("content")
-            if isinstance(content, list):
-                for c in content:
-                    if isinstance(c, dict) and c.get("type") == "tool_result":
-                        name, inp, turn = calls.get(c.get("tool_use_id"), ("?", {}, len(turn_order)))
-                        text = _content_text(c.get("content"))
-                        if c.get("is_error"):
-                            errors[name] += 1
-                        events.append({"turn": turn, "chars": len(text), "tool": name, "input": inp,
-                                       "ts": ts, "error": bool(c.get("is_error"))})
-                    elif isinstance(c, dict) and c.get("type") == "text" and not r.get("isSidechain"):
-                        commands += COMMAND_RE.findall(c.get("text", ""))
-            elif isinstance(content, str) and not r.get("isSidechain"):
-                commands += COMMAND_RE.findall(content)
-                if first_prompt is None and content.strip() and not content.lstrip().startswith("<"):
-                    first_prompt = content.strip()[:300]
-            if first_prompt is None and isinstance(content, str) and "<command-args>" in content:
-                a = re.search(r"<command-args>(.*?)</command-args>", content, re.S)
-                if a and a.group(1).strip():
-                    first_prompt = a.group(1).strip()[:300]
+            blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+            for c in blocks:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_result":
+                    name, inp, info, t0 = calls.get(c.get("tool_use_id"), ("?", {}, None, None))
+                    text, image = _result_text(c.get("content"))
+                    err = bool(c.get("is_error"))
+                    errors[name] += err
+                    if t0 and ts and (epoch(ts) or 0) - (epoch(t0) or 0) > 240:
+                        between[len(turns)].add("slow_tool")
+                    if "[Request interrupted by user" in text or "doesn't want to proceed" in text:
+                        interrupts += 1
+                    ops.append(("result", {"turn": len(turns), "chars": len(text), "image": image, "tool": name,
+                                           "input": inp, "ts": ts, "error": err, "info": info,
+                                           "lines": _lines(text) if info and info["paths"] else {},
+                                           "digest": hash(text)}))
+                elif c.get("type") == "text" and not r.get("isCompactSummary"):
+                    text = (c.get("text") or "").strip()
+                    if text.startswith("[Request interrupted by user"):
+                        interrupts += 1
+                        continue
+                    if text and (agent_id != "main" or not r.get("isMeta")):
+                        between[len(turns)].add("message")
+                    if r.get("isMeta") or r.get("isSidechain") or not text:
+                        continue
+                    if text.startswith("<command-"):  # the user ran a slash command
+                        cmds = COMMAND_RE.findall(text)
+                        commands += cmds
+                        arg = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+                        if any(x.split(":")[-1] not in BUILTIN_COMMANDS for x in cmds):
+                            prompts += 1
+                            first_prompt = first_prompt or (arg and arg.group(1).strip()[:300]) or None
+                    elif not text.startswith("<") or text.startswith("<pasted_content"):
+                        prompts += 1
+                        first_prompt = first_prompt or text[:300]
 
-    W = weights()
-    turns = [msgs[mid] for mid in turn_order]
-    for tr in turns:
-        for k in ("input", "cache_write", "cache_read", "output"):
-            tr.setdefault(k, 0)
     T = len(turns)
-    tot = {k: sum(tr[k] for tr in turns) for k in W}
-    weighted = sum(tot[k] * W[k] for k in W)
-    ctx = [tr["input"] + tr["cache_write"] + tr["cache_read"] for tr in turns]
-    daily = defaultdict(lambda: dict.fromkeys(W, 0))
-    daily_usd = defaultdict(lambda: dict.fromkeys(W, 0.0))
-    hourly_usd = defaultdict(float)  # UTC hour "YYYY-MM-DDTHH" -> USD
-    usd = dict.fromkeys(W, 0.0)
+    ctx = [tr["ctx"] for tr in turns]
+    cuts = set(boundaries) | {i for i in range(1, T) if ctx[i] < ctx[i - 1] * 0.7}
+    cuts = sorted(cuts)
+    events = [x for k, x in ops if k == "result"]
+    _size_events(events, turns)
+
+    # ---- what each tool result cost: written to cache on the next turn, then re-read every
+    # turn until the context is cut
+    rp_sum = [0.0]
     for tr in turns:
-        c = tr.get("usd") or dict.fromkeys(W, 0.0)
-        for k in W:
-            usd[k] += c[k]
-        d = _local_day(tr.get("ts"))
-        if d:
-            for k in W:
-                daily[d][k] += tr[k]
-                daily_usd[d][k] += c[k]
-        if tr.get("ts"):
-            hourly_usd[tr["ts"][:13]] += sum(c.values())
-
-    # ---- per tool result: carry cost + waste classification -----------------
-    def carry_end(turn):
-        for c in compactions:
-            if c > turn:
-                return c
-        return T
-
-    seen_sig = {}  # sig -> turn last read
-    reads = []
+        rp_sum.append(rp_sum[-1] + tr["rp"])
     for ev in events:
-        tok = ev["chars"] / CHARS_PER_TOKEN
-        remaining = max(0, carry_end(ev["turn"]) - ev["turn"])
-        ev["tokens"] = int(tok)
-        ev["carry_turns"] = remaining
-        # written to cache once, then re-read every later turn until compaction
-        ev["cost"] = tok * W["cache_write"] + tok * W["cache_read"] * max(0, remaining - 1)
-        ev["kind"] = None
-        ev["avoidable"] = 0.0
-        rt = read_targets(ev["tool"], ev["input"], cwd)
-        if rt and not ev["error"]:
-            paths, sig, whole = rt
-            ev["paths"], ev["whole"] = paths, whole
-            prev = seen_sig.get(sig)
-            if prev is not None:
-                edited = any(prev < e <= ev["turn"] for p in paths for e in edits.get(p, []))
-                compacted = any(prev < c <= ev["turn"] for c in compactions)
-                if not edited and not compacted:
-                    ev["kind"] = "reread"
-                    ev["avoidable"] = ev["cost"]
-            seen_sig[sig] = ev["turn"]
-            reads.append(ev)
-        if ev["kind"] is None and ev["chars"] > OVERSIZE_CHARS and (
-            (rt and rt[2]) or (ev["tool"] == "Bash" and not rt)
-        ):
+        k = ev["turn"]  # index of the next turn, the first to carry this result
+        end = next((c for c in cuts if c > k), T)
+        ev["carry_turns"] = max(0, end - k)
+        ev["usd"] = ev["tokens"] * (turns[k]["wp"] + rp_sum[end] - rp_sum[k + 1]) if k < T and k not in cuts else 0.0
+        ev["kind"], ev["waste"], ev["potential"] = None, 0.0, 0.0
+        ev["paths"] = (ev["info"] or {}).get("paths", [])
+
+    _find_rereads(ops, cuts)
+    for ev in events:
+        info = ev["info"]
+        big = info["whole"] if info and info["paths"] else ev["tool"] == "Bash"
+        if ev["kind"] is None and big and ev["tokens"] > OVERSIZE_TOKENS and not ev["image"]:
             ev["kind"] = "oversize"
-            ev["avoidable"] = ev["cost"] * (ev["chars"] - OVERSIZE_CHARS) / ev["chars"]
-        if rt and any("/.claude/projects/" in p and p.endswith(".jsonl") for p in rt[0]):
-            ev["transcript_read"] = True
+            ev["potential"] = ev["usd"] * (1 - OVERSIZE_TOKENS / ev["tokens"])
+        ev["transcript_read"] = any("/.claude/projects/" in p and p.endswith(".jsonl") for p in ev["paths"])
 
-    skill = None
-    for c in commands:
-        if c.split(":")[-1] not in BUILTIN_COMMANDS:
-            skill = c
-            break
-
+    skill = next((c for c in commands if c.split(":")[-1] not in BUILTIN_COMMANDS), None)
     return {
         "agent_id": agent_id,
-        "type": meta.get("agentType", "main") if agent_id != "main" else "main",
+        "type": "main" if agent_id == "main" else meta.get("agentType") or "subagent",
         "description": meta.get("description"),
-        "model": Counter(tr.get("model") for tr in turns).most_common(1)[0][0] if turns else meta.get("model"),
-        "turns": T,
-        "tokens": tot,
-        "weighted": weighted,
+        "model": Counter(tr["model"] for tr in turns).most_common(1)[0][0] if turns else meta.get("model"),
+        "turns": sum(not tr["inherited"] for tr in turns),
         "first_ctx": ctx[0] if ctx else 0,
-        "peak_ctx": max(ctx) if ctx else 0,
+        "peak_ctx": max(ctx, default=0),
         "ctx_series": ctx,
-        "compactions": compactions,
+        # what the first turn's context (system prompt, tools, CLAUDE.md, task) cost over the whole run
+        "base_usd": ctx[0] * (turns[0]["wp"] + rp_sum[T] - rp_sum[1]) if turns else 0.0,
+        # cost of re-reading the part of the context above 150k
+        "above_150k_usd": sum(max(0, tr["ctx"] - 150_000) * tr["rp"] for tr in turns),
+        "compactions": n_compactions,
         "tool_calls": dict(tool_calls),
-        "errors": dict(errors),
+        "errors": {k: v for k, v in errors.items() if v},
         "events": events,
-        "daily": dict(daily),
-        "daily_usd": dict(daily_usd),
-        "hourly_usd": dict(hourly_usd),
-        "usd": usd,
-        "usd_total": sum(usd.values()),
-        "limit_hits": limit_hits,
-        "start": first_ts,
-        "end": last_ts,
-        "cwd": cwd,
-        "skill": skill,
-        "first_prompt": first_prompt,
-        "title": title,
-        "version": version,
+        "rebuilds": _find_rebuilds(turns, set(boundaries), between, agent_id == "main"),
+        "limit_hits": limit_hits, "cost_states": cost_states,
+        "prompts": prompts, "interrupts": interrupts,
+        "start": first_ts, "end": last_ts, "cwd": cwd, "skill": skill,
+        "first_prompt": first_prompt, "title": title, "version": version,
+        **_totals(turns),
     }
 
 
-def parse_session(main_path):
-    sid = os.path.basename(main_path)[: -len(".jsonl")]
-    main = parse_agent(main_path, "main")
-    agents = [main]
-    sub_dir = os.path.join(os.path.dirname(main_path), sid, "subagents")
-    if os.path.isdir(sub_dir):
-        for fn in sorted(os.listdir(sub_dir)):
-            if not fn.endswith(".jsonl"):
+def _size_events(events, turns):
+    """Estimate each tool result's tokens.
+
+    The API reports context size per turn, so growth between two turns bounds what the results
+    in between can weigh. Turns with a single text result also calibrate characters per token.
+    """
+    by_turn = defaultdict(list)
+    for ev in events:
+        by_turn[ev["turn"]].append(ev)
+    growth = {}
+    for k in by_turn:
+        if 0 < k < len(turns) and turns[k]["ctx"] >= turns[k - 1]["ctx"]:
+            growth[k] = max(0, turns[k]["ctx"] - turns[k - 1]["ctx"] - turns[k - 1]["out"])
+    ratios = [evs[0]["chars"] / growth[k] for k, evs in by_turn.items()
+              if len(evs) == 1 and evs[0]["chars"] > 2000 and not evs[0]["image"] and growth.get(k)]
+    ratios = [r for r in ratios if 1.5 <= r <= 5]  # outside this, something else entered the context too
+    cpt = median(ratios) if len(ratios) >= 5 else CHARS_PER_TOKEN
+    for k, evs in by_turn.items():
+        for ev in evs:
+            ev["tokens"] = ev["chars"] / cpt
+        images = [ev for ev in evs if ev["image"]]
+        total = sum(ev["tokens"] for ev in evs)
+        if k in growth and images:
+            for ev in images:
+                ev["tokens"] += max(0, growth[k] - total) / len(images)
+        elif k in growth and total > growth[k]:
+            for ev in evs:
+                ev["tokens"] *= growth[k] / total
+        for ev in evs:
+            ev["tokens"] = int(ev["tokens"])
+
+
+def _find_rereads(ops, cuts):
+    """Flag results whose content the agent already had: same file, same lines, still in context.
+
+    Compares the text that came back, so a file that changed for any reason is not a re-read.
+    A read that follows an edit (or a script that mentions the file) is a legitimate check.
+    """
+    seen, segment = {}, 0  # path -> {"lines": set, "digests": set}
+    for kind, x in ops:
+        if kind == "write":
+            seen.pop(x, None)
+        elif kind == "run":
+            for p in [p for p in seen if os.path.basename(p) in x]:
+                del seen[p]
+        else:
+            now = sum(c <= x["turn"] for c in cuts)
+            if now != segment:
+                seen, segment = {}, now
+            if x["error"] or not x["paths"] or x["image"]:
                 continue
-            p = os.path.join(sub_dir, fn)
-            meta = {}
-            mp = p[: -len(".jsonl")] + ".meta.json"
-            if os.path.exists(mp):
-                try:
-                    with open(mp) as f:
-                        meta = json.load(f)
-                except (OSError, ValueError):
-                    pass
-            aid = fn[len("agent-"):-len(".jsonl")] if fn.startswith("agent-") else fn[:-6]
-            a = parse_agent(p, aid, meta, cwd_hint=main["cwd"])
-            if a["turns"]:
-                agents.append(a)
-    return sid, agents
+            old = [seen[p] for p in x["paths"] if p in seen]
+            if old:
+                f = 1.0 if any(x["digest"] in o["digests"] for o in old) else \
+                    overlap(x["lines"], set().union(*(o["lines"] for o in old))) if len(x["lines"]) >= 5 else 0.0
+                if f >= DUP_MIN:
+                    x["kind"], x["waste"] = "reread", x["usd"] * f
+            for p in x["paths"]:
+                o = seen.setdefault(p, {"lines": set(), "digests": set()})
+                o["lines"].update(x["lines"])
+                o["digests"].add(x["digest"])
+
+
+def _find_rebuilds(turns, compacted, between, is_main):
+    """Turns that paid to write context to the cache again although it had been cached before.
+
+    waste = tokens rewritten x (cache write price - cache read price).
+    """
+    out = []
+    for i in range(1, len(turns)):
+        a, b = turns[i - 1], turns[i]
+        if i in compacted or b["inherited"] or b["ctx"] < a["ctx"] * 0.7:
+            continue
+        # tokens after the last cache breakpoint may never have been cached: don't count them
+        lost = min(a["cr"] + a["cw"], b["ctx"]) - b["cr"]
+        if lost < max(REBUILD_MIN_TOKENS, 0.3 * a["ctx"]):
+            continue
+        gap = ((epoch(b["ts"]) or 0) - (epoch(a["end"]) or 0)) / 60
+        why = between[i]
+        if a["model"] != b["model"]:
+            cause = "model_switch"
+        elif gap < a["ttl"]:
+            cause = "prefix_changed"
+        elif "limit" in why:
+            cause = "limit_pause"
+        elif "slow_tool" in why:
+            cause = "slow_tool"
+        elif is_main:
+            cause = "user_away"
+        else:
+            cause = "agent_resumed" if "message" in why else "agent_idle"
+        out.append({"turn": i + 1, "ts": b["ts"], "tokens": lost, "gap_min": round(gap, 1), "ttl_min": a["ttl"],
+                    "cause": cause, "usd": lost * max(0.0, b["wp"] - b["rp"])})
+    return out
+
+
+def parse_model_calls(path):
+    """Compaction calls, which Claude Code logs apart from the conversation. None if there are none."""
+    turns, model, start, end = [], None, None, None
+    for r in _records(path):
+        a = r.get("attachment") if isinstance(r.get("attachment"), dict) else {}
+        if isinstance(a.get("sent"), dict):
+            model = a["sent"].get("model") or model
+        came = a.get("came")
+        if isinstance(came, dict) and came.get("usage"):
+            ts = r.get("timestamp")
+            start, end = start or ts, ts
+            turns.append(_turn(came.get("requestId") or r.get("uuid"), model, came["usage"], ts))
+    if not turns:
+        return None
+    return {"agent_id": "model-calls", "type": "(compaction)", "description": None, "model": model,
+            "turns": len(turns), "first_ctx": 0, "peak_ctx": 0, "ctx_series": [], "base_usd": 0.0,
+            "above_150k_usd": 0.0, "compactions": 0, "tool_calls": {}, "errors": {}, "events": [], "rebuilds": [],
+            "limit_hits": [], "cost_states": [], "prompts": 0, "interrupts": 0, "start": start, "end": end,
+            "cwd": None, "skill": None, "first_prompt": None, "title": None, "version": None, **_totals(turns)}
+
+
+def _sub_dir(main_path):
+    return os.path.join(main_path[: -len(".jsonl")], "subagents")
 
 
 def session_files(main_path):
     """All files whose change should invalidate a cached parse."""
-    sid = os.path.basename(main_path)[: -len(".jsonl")]
     files = [main_path]
-    sub_dir = os.path.join(os.path.dirname(main_path), sid, "subagents")
-    if os.path.isdir(sub_dir):
-        files += [os.path.join(sub_dir, f) for f in sorted(os.listdir(sub_dir))]
+    for d, _, names in sorted(os.walk(_sub_dir(main_path))):
+        files += [os.path.join(d, f) for f in sorted(names)]
     return files
+
+
+def parse_session(main_path, skip_ids=()):
+    sid = os.path.basename(main_path)[: -len(".jsonl")]
+    main = parse_agent(main_path, "main", skip_ids=skip_ids)
+    agents = [main]
+    for p in session_files(main_path)[1:]:
+        fn = os.path.basename(p)
+        if os.path.basename(os.path.dirname(p)) == "model-calls":
+            a = parse_model_calls(p)
+            if a:
+                agents.append(a)
+        elif fn.endswith(".jsonl"):
+            meta = {}
+            try:
+                with open(p[: -len(".jsonl")] + ".meta.json") as f:
+                    meta = json.load(f)
+            except (OSError, ValueError):
+                pass
+            aid = fn[: -len(".jsonl")]
+            a = parse_agent(p, aid[len("agent-"):] if aid.startswith("agent-") else aid, meta,
+                            cwd_hint=main["cwd"], skip_ids=skip_ids)
+            if a["turns"]:
+                agents.append(a)
+    return sid, agents

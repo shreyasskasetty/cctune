@@ -3,121 +3,299 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from cctune.analyze import analyze_session, compare, suggestions, workflow_report  # noqa: E402
+from cctune.parse import parse_session  # noqa: E402
+from cctune.pricing import price_turn, rates  # noqa: E402
+from cctune.reads import classify  # noqa: E402
 
-def asst(mid, turn_usage, tools=(), ts="2026-12-01T10:00:00Z"):
-    return {"type": "assistant", "timestamp": ts, "cwd": "/repo",
-            "message": {"id": mid, "model": "claude-opus-5-5", "usage": turn_usage,
-                        "content": [{"type": "tool_use", "id": tid, "name": n, "input": i} for tid, n, i in tools]}}
+OPUS = "claude-opus-5-5"
 
 
-def result(tid, text, ts="2026-12-01T10:00:01Z"):
-    return {"type": "user", "timestamp": ts,
+def at(minute):
+    return f"2026-12-01T{10 + minute // 60:02d}:{minute % 60:02d}:00Z"
+
+
+def usage(read=0, write=0, out=10, inp=0, ttl="1h"):
+    return {"input_tokens": inp, "cache_creation_input_tokens": write, "cache_read_input_tokens": read,
+            "output_tokens": out, "cache_creation": {f"ephemeral_{ttl}_input_tokens": write}}
+
+
+def asst(mid, u, tools=(), minute=0, model=OPUS):
+    return {"type": "assistant", "timestamp": at(minute), "cwd": "/repo",
+            "message": {"id": mid, "model": model, "usage": u,
+                        "content": [{"type": "tool_use", "id": t, "name": n, "input": i} for t, n, i in tools]}}
+
+
+def result(tid, text, minute=0):
+    return {"type": "user", "timestamp": at(minute),
             "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": text}]}}
 
 
-def U(cr):
-    return {"input_tokens": 1, "cache_creation_input_tokens": 100, "cache_read_input_tokens": cr, "output_tokens": 10}
+def user(text, minute=0, **kw):
+    return {"type": "user", "timestamp": at(minute), "cwd": "/repo", "message": {"content": text}, **kw}
 
 
-class ParseTest(unittest.TestCase):
-    def test_reread_and_usage(self):
-        from cctune.parse import parse_session
-        from cctune.analyze import analyze_session
-        with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "s1.jsonl")
-            rows = [
-                {"type": "user", "timestamp": "2026-12-01T10:00:00Z", "cwd": "/repo",
-                 "message": {"content": "<command-name>/my-flow</command-name><command-args>do it</command-args>"}},
-                asst("m1", U(1000), [("t1", "Read", {"file_path": "/repo/a.py"})]),
-                asst("m1", U(1000)),  # streamed duplicate: must not count twice
-                result("t1", "x" * 80000),
-                asst("m2", U(2000), [("t2", "Read", {"file_path": "/repo/a.py"})]),
-                result("t2", "x" * 80000),
-                asst("m3", U(3000), [("t3", "Edit", {"file_path": "/repo/a.py"})]),
-                result("t3", "ok"),
-                asst("m4", U(4000), [("t4", "Read", {"file_path": "/repo/a.py"})]),
-                result("t4", "x" * 400),
-                asst("m5", U(5000)),
-            ]
-            with open(p, "w") as f:
-                f.write("\n".join(json.dumps(r) for r in rows))
-            sid, agents = parse_session(p)
-            a = agents[0]
-            self.assertEqual(a["turns"], 5)
-            self.assertEqual(a["tokens"]["cache_read"], 15000)
-            self.assertEqual(a["skill"], "my-flow")
-            kinds = [e["kind"] for e in a["events"]]
-            # 1st read: oversize; 2nd: reread (unchanged); after Edit: legit re-read
-            self.assertEqual(kinds, ["oversize", "reread", None, None])
-            summary, detail = analyze_session(sid, agents)
-            self.assertGreater(summary["avoidable"], 0)
-            self.assertEqual(summary["workflow"], "my-flow")
+def text_of(name, n=2000):
+    return "\n".join(f"{i}\t{name} line number {i} has some content" for i in range(n))
 
 
-class HookTest(unittest.TestCase):
-    def run_hook(self, home, data, mode):
-        env = dict(os.environ, CCTUNE_HOME=home, CCTUNE_MODE=mode)
+def write(path, rows):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("\n".join(json.dumps(r) for r in rows))
+
+
+class TempCase(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dir = os.path.realpath(t.name)
+
+    def session(self, rows, subagents=None, sid="s1"):
+        p = os.path.join(self.dir, "proj", sid + ".jsonl")
+        write(p, rows)
+        for aid, sub in (subagents or {}).items():
+            write(os.path.join(self.dir, "proj", sid, "subagents", aid), sub)
+        return p
+
+
+class ReadsTest(unittest.TestCase):
+    def bash(self, cmd):
+        return classify("Bash", {"command": cmd}, "/r")
+
+    def test_reads(self):
+        for cmd, paths, whole in [
+            ("cat a.py", ["/r/a.py"], ["/r/a.py"]),
+            ("cd sub && cat a.py b.md", ["/r/sub/a.py", "/r/sub/b.md"], ["/r/sub/a.py", "/r/sub/b.md"]),
+            ("sed -n 1,20p a.py", ["/r/a.py"], []),
+            ("head -n 20 a.py", ["/r/a.py"], []),
+            ("cat a.py | grep foo", ["/r/a.py"], []),
+            ("cat a.py 2>/dev/null; echo ---; cat Makefile", ["/r/a.py", "/r/Makefile"], ["/r/a.py", "/r/Makefile"]),
+        ]:
+            c = self.bash(cmd)
+            self.assertEqual((c["paths"], c["whole"], c["pure"]), (paths, whole, True), cmd)
+
+    def test_not_reads(self):
+        for cmd in ["cat > out.py <<'EOF'\ncat a.py\nEOF", "python3 - <<'EOF'\nopen('cat a.py')\nEOF",
+                    'grep "cat a.py" b.txt', "cat a.py > b.py", "cat $FILE", "make test | tail -5", "echo 'unbalanced"]:
+            self.assertEqual(self.bash(cmd)["paths"], [], cmd)
+
+    def test_writes_and_purity(self):
+        self.assertEqual(self.bash("sed -i '' s/a/b/ a.py")["writes"][-1], "/r/a.py")
+        self.assertEqual(self.bash("cat a.py > b.py")["writes"], ["/r/b.py"])
+        self.assertFalse(self.bash("make && cat log.txt")["pure"])
+        self.assertFalse(self.bash("cat a.py > b.py")["pure"])
+
+    def test_images_are_not_whole_text_reads(self):
+        self.assertEqual(classify("Read", {"file_path": "/x/a.png"}, "/r")["whole"], [])
+
+
+class PricingTest(unittest.TestCase):
+    def test_model_ids(self):
+        self.assertEqual(rates("claude-opus-5-6")[0]["input"], 4.0)       # not Opus 5
+        self.assertEqual(rates("claude-opus-5")[0]["input"], 5.0)
+        self.assertEqual(rates("claude-opus-4-1-20250805")[0]["input"], 15.0)
+        self.assertEqual(rates("us.anthropic.claude-haiku-4-5-20251001-v1:0")[1], "claude-haiku-4-5")
+        self.assertEqual(rates("claude-opus-4-8[1m]")[1], "claude-opus-4-8")
+        r, known = rates("claude-sonnet-9")                                # unknown: newest Sonnet, flagged
+        self.assertEqual((r["input"], known), (2.0, None))
+
+    def test_turn(self):
+        usd, wp, rp = price_turn(OPUS, usage(read=1_000_000, write=1_000_000, out=0))
+        self.assertAlmostEqual(usd["cache_write"], 8.0)
+        self.assertAlmostEqual(usd["cache_read"], 0.2)
+        self.assertAlmostEqual(wp * 1e6, 8.0)
+        usd, _, _ = price_turn(OPUS, {**usage(write=1_000_000, ttl="5m"), "speed": "fast"})
+        self.assertAlmostEqual(usd["cache_write"], 10.0)
+
+
+class ParseTest(TempCase):
+    def test_usage_rereads_and_tokens(self):
+        big = text_of("a")
+        tok = int(len(big) / 2.5)
+        rows = [
+            user("<command-name>/my-flow</command-name><command-args>do it</command-args>"),
+            asst("m1", usage(0, 20_000), [("t1", "Read", {"file_path": "/repo/a.py"})]),
+            asst("m1", usage(0, 20_000)),  # second record of the same response: not counted twice
+            result("t1", big),
+            asst("m2", usage(20_000, tok), [("t2", "Bash", {"command": "cat a.py"})]),
+            result("t2", big),  # same content through another command
+            asst("m3", usage(20_000 + tok, tok), [("t3", "Edit", {"file_path": "/repo/a.py"})]),
+            result("t3", "ok"),
+            asst("m4", usage(20_000 + 2 * tok, 10), [("t4", "Read", {"file_path": "/repo/a.py"})]),
+            result("t4", big),  # checking an edit: legitimate
+            asst("m5", usage(20_010 + 2 * tok, tok)),
+        ]
+        sid, agents = parse_session(self.session(rows))
+        a = agents[0]
+        self.assertEqual((a["turns"], a["skill"], a["prompts"]), (5, "my-flow", 1))
+        self.assertEqual(a["tokens"]["cache_write"], 20_010 + 3 * tok)
+        self.assertEqual([e["kind"] for e in a["events"]], ["oversize", "reread", None, "oversize"])
+        self.assertAlmostEqual(a["events"][0]["tokens"], tok, delta=tok * 0.02)
+        first = a["events"][0]  # written once on turn 2, then re-read on turns 3 to 5
+        self.assertAlmostEqual(first["usd"], first["tokens"] * (8 + 3 * 0.2) / 1e6, places=6)
+        s, _ = analyze_session(sid, agents)
+        self.assertGreater(s["waste_usd"], 0)
+        self.assertLess(s["waste_usd"] + s["potential_usd"], s["usd"])
+
+    def test_result_size_is_bounded_by_context_growth(self):
+        rows = [asst("m1", usage(0, 20_000), [("t1", "Bash", {"command": "x"})]), result("t1", "y" * 100_000),
+                asst("m2", usage(20_000, 1_010))]
+        self.assertEqual(parse_session(self.session(rows))[1][0]["events"][0]["tokens"], 1_000)
+
+    def test_quoted_command_is_not_a_workflow(self):
+        rows = [user("Fix this\n<command-name>/other</command-name>"),
+                user("summary <command-name>/other</command-name>", isCompactSummary=True), asst("m1", usage(0, 10))]
+        self.assertIsNone(parse_session(self.session(rows))[1][0]["skill"])
+
+    def test_cache_rebuilds(self):
+        main = [user("go"), asst("m1", usage(0, 100_000), minute=0), user("back", 90),
+                asst("m2", usage(0, 100_100), minute=90),       # idle past the 1-hour TTL
+                asst("m3", usage(100_100, 50), minute=91),      # normal
+                asst("m4", usage(0, 100_200), minute=92, model="claude-sonnet-5-5"),
+                {"type": "system", "subtype": "compact_boundary", "timestamp": at(93)},
+                asst("m5", usage(0, 80_000), minute=94, model="claude-sonnet-5-5")]  # compaction: expected
+        sub = [asst("a1", usage(0, 100_000, ttl="5m"), minute=0), user("more work", 9, isSidechain=True, isMeta=True),
+               asst("a2", usage(0, 100_100, ttl="5m"), minute=9)]
+        sid, agents = parse_session(self.session(main, {"agent-x.jsonl": sub}))
+        self.assertEqual([r["cause"] for r in agents[0]["rebuilds"]], ["user_away", "model_switch"])
+        r = agents[1]["rebuilds"][0]
+        self.assertEqual((r["cause"], r["tokens"]), ("agent_resumed", 100_000))
+        self.assertAlmostEqual(r["usd"], 100_000 * (5 - 0.2) / 1e6)
+        _, d = analyze_session(sid, agents)
+        self.assertIn("idle_agents", [s["id"] for s in suggestions([d])])
+
+    def test_cross_agent_duplicates_compare_content(self):
+        def sub(mid, body):
+            return [asst(mid + "1", usage(0, 20_000), [("t", "Read", {"file_path": "/repo/a.py"})]), result("t", body),
+                    asst(mid + "2", usage(20_000, 40_000))]
+        _, agents = parse_session(self.session([asst("m", usage(0, 9))], {
+            "agent-a.jsonl": sub("a", text_of("a", 100)), "agent-b.jsonl": sub("b", text_of("a", 100)),
+            "agent-c.jsonl": sub("c", text_of("other part", 100))}))
+        analyze_session("s", agents)
+        self.assertEqual([a["events"][0]["kind"] for a in agents[1:]], [None, "cross_dup", None])
+
+    def test_compaction_calls_and_reported_cost(self):
+        rows = [asst("m1", usage(0, 1_000_000), minute=1),
+                {"type": "cost-state", "startTime": 1000 * 1796119200, "totalCostUSD": 8.5}]  # 10:00 UTC
+        call = [{"type": "attachment", "timestamp": at(1), "attachment": {"sent": {"model": OPUS}}},
+                {"type": "attachment", "timestamp": at(1),
+                 "attachment": {"came": {"requestId": "r", "usage": usage(1_000_000, out=0)}}}]
+        sid, agents = parse_session(self.session(rows, {"model-calls/calls.jsonl.record": call}))
+        s, _ = analyze_session(sid, agents)
+        self.assertEqual([a["type"] for a in agents], ["main", "(compaction)"])
+        self.assertAlmostEqual(s["usd"], 8.2, places=2)
+        self.assertEqual(s["check"]["reported"], 8.5)
+        self.assertAlmostEqual(s["check"]["ours"], 8.2, places=2)
+
+
+class StoreTest(TempCase):
+    def test_continued_sessions_count_once(self):
+        shared = asst("m1", usage(0, 100_000))
+        self.session([shared], sid="old")
+        time.sleep(0.02)
+        self.session([shared, asst("m2", usage(100_000, 100), minute=1)], sid="new")
+        code = ("import json; from cctune import store; "
+                "print(json.dumps({d['summary']['id']: [d['summary']['turns'], d['summary']['tokens']] for d in store.scan()}))")
+        env = dict(os.environ, CCTUNE_HOME=os.path.join(self.dir, "home"), CCTUNE_PROJECTS=self.dir)
+        for _ in range(2):  # cold and cached
+            out = json.loads(subprocess.check_output([sys.executable, "-c", code], env=env, cwd=ROOT))
+            self.assertEqual(out["old"][0] + out["new"][0], 2)
+            self.assertEqual(sum(v[1]["cache_write"] for v in out.values()), 100_100)
+
+    def test_compare(self):
+        def run(day, usd):
+            return {"summary": {"workflow": "w", "start": f"2026-12-{day:02d}T00:00:00Z", "usd": usd, "turns": 10,
+                                "waste_pct": 0, "peak_ctx": 1, "prompts": 1, "interrupts": 0, "tool_errors": 0,
+                                "tool_calls": 5}}
+        c = compare([run(1, 10), run(2, 20), run(3, 30), run(8, 5)], "w", 1796428800)  # 2026-12-05
+        self.assertEqual((c["n"], c["enough"]), ({"before": 3, "after": 1}, False))
+        self.assertEqual((c["rows"][0]["before"], c["rows"][0]["after"]), (20, 5))
+        self.assertEqual(workflow_report([], "none")["suggestions"], [])
+
+
+class HookTest(TempCase):
+    def hook(self, data, mode):
+        env = dict(os.environ, CCTUNE_HOME=os.path.join(self.dir, "home"), CCTUNE_MODE=mode)
         r = subprocess.run([sys.executable, os.path.join(ROOT, "cctune", "hook.py")],
-                           input=json.dumps(data), capture_output=True, text=True, env=env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return json.loads(r.stdout) if r.stdout.strip() else None
+                           input=data if isinstance(data, str) else json.dumps(data),
+                           capture_output=True, text=True, env=env, cwd=self.dir)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else None
+
+    def log(self):
+        try:
+            with open(os.path.join(self.dir, "home", "interventions.jsonl")) as f:
+                return [json.loads(x) for x in f]
+        except FileNotFoundError:
+            return []
+
+    def file(self, name, text):
+        p = os.path.join(self.dir, name)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def ev(self, tool, inp, when="Pre", **kw):
+        return {"hook_event_name": f"{when}ToolUse", "session_id": "s", "cwd": self.dir, "tool_name": tool,
+                "tool_input": inp, "tool_response": {"stdout": "ok"}, **kw}
 
     def test_enforce_denies_reread_once(self):
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as repo:
-            f = os.path.join(repo, "a.py")
-            with open(f, "w") as fh:
-                fh.write("x\n" * 10)
-            ev = {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": repo,
-                  "tool_name": "Read", "tool_input": {"file_path": f}}
-            self.assertIsNone(self.run_hook(home, ev, "enforce"))          # first read: fine
-            out = self.run_hook(home, ev, "enforce")                        # re-read: denied
-            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
-            self.assertIsNone(self.run_hook(home, ev, "enforce"))          # retry: allowed
-            # after an edit, reading again is legitimate
-            self.run_hook(home, {**ev, "tool_name": "Edit", "tool_input": {"file_path": f}}, "enforce")
-            self.assertIsNone(self.run_hook(home, ev, "enforce"))
+        f = self.file("a.py", "x\n")
+        pre, post = self.ev("Read", {"file_path": f}), self.ev("Read", {"file_path": f}, "Post")
+        self.assertIsNone(self.hook(pre, "enforce"))
+        self.assertIsNone(self.hook(pre, "enforce"))      # the first read never succeeded: not a re-read
+        self.hook(post, "enforce")
+        self.assertIsNone(self.hook({**pre, "agent_id": "sub"}, "enforce"))  # another agent has its own context
+        self.assertEqual(self.hook(pre, "enforce")["permissionDecision"], "deny")
+        self.assertIsNone(self.hook(pre, "enforce"))      # an identical retry goes through
+        self.file("a.py", "changed\n")
+        self.assertIsNone(self.hook(pre, "enforce"))
 
     def test_duplicate_registration_handles_each_call_once(self):
-        # plugin hook + settings.json hook both fire for the same tool call
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as repo:
-            f = os.path.join(repo, "a.py")
-            with open(f, "w") as fh:
-                fh.write("x\n")
-            ev = {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": repo, "tool_use_id": "t1",
-                  "tool_name": "Read", "tool_input": {"file_path": f}}
-            self.assertIsNone(self.run_hook(home, ev, "enforce"))
-            self.assertIsNone(self.run_hook(home, ev, "enforce"))          # same call, second copy: no deny
-            out = self.run_hook(home, {**ev, "tool_use_id": "t2"}, "enforce")  # a real reread
-            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        f = self.file("a.py", "x\n")
+        for _ in range(2):
+            self.assertIsNone(self.hook(self.ev("Read", {"file_path": f}, tool_use_id="t1"), "enforce"))
+            self.assertIsNone(self.hook(self.ev("Read", {"file_path": f}, "Post", tool_use_id="t1"), "enforce"))
+        self.assertEqual(self.hook(self.ev("Read", {"file_path": f}, tool_use_id="t2"), "enforce")["permissionDecision"], "deny")
 
-    def test_shadow_never_outputs_and_advise_hints(self):
-        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as repo:
-            f = os.path.join(repo, "big.md")
-            with open(f, "w") as fh:
-                fh.write("line\n" * 1000)
-            pre = {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": repo,
-                   "tool_name": "Bash", "tool_input": {"command": "cat big.md"}}
-            post = {**pre, "hook_event_name": "PostToolUse", "tool_response": {"stdout": "line\n" * 1000}}
-            self.assertIsNone(self.run_hook(home, pre, "shadow"))
-            self.assertIsNone(self.run_hook(home, post, "shadow"))
-            with open(os.path.join(home, "interventions.jsonl")) as fh:
-                self.assertIn("would_deny", fh.read())
-            pre2 = {**pre, "session_id": "s2"}
-            self.assertIsNone(self.run_hook(home, pre2, "advise"))
-            out = self.run_hook(home, {**post, "session_id": "s2"}, "advise")
-            self.assertIn("grep -n", out["hookSpecificOutput"]["additionalContext"])
+    def test_shadow_only_logs_and_advise_hints(self):
+        self.file("big.md", "some line of text\n" * 2000)
+        inp = {"command": "cat big.md"}
+        self.assertIsNone(self.hook(self.ev("Bash", inp), "shadow"))
+        self.assertIsNone(self.hook(self.ev("Bash", inp, "Post"), "shadow"))
+        self.assertEqual([(r["rule"], r["action"]) for r in self.log()], [("large_read", "would_deny")])
+        self.assertIsNone(self.hook(self.ev("Bash", inp, session_id="s2"), "advise"))
+        self.assertIn("grep -n", self.hook(self.ev("Bash", inp, "Post", session_id="s2"), "advise")["additionalContext"])
+
+    def test_no_false_alarms(self):
+        self.file("big.py", "some line of text\n" * 2000)
+        png = self.file("shot.png", "x" * 100_000)
+        for tool, inp in [("Read", {"file_path": png}), ("Read", {"file_path": "big.py", "offset": 1, "limit": 50}),
+                          ("Bash", {"command": "python3 - <<'EOF'\ns = 'cat big.py'\nEOF"}),
+                          ("Bash", {"command": "make && cat big.py"})]:
+            self.assertIsNone(self.hook(self.ev(tool, inp), "enforce"), inp)
+        self.assertEqual(self.log(), [])
+
+    def test_waking_an_idle_agent(self):
+        tr = self.session([asst("m", usage())])
+        sub = os.path.join(tr[:-6], "subagents", "agent-abc.jsonl")
+        write(sub, [asst("a", usage(150_000, 1_000))])
+        ev = self.ev("SendMessage", {"to": "abc", "message": "next round"}, transcript_path=tr)
+        self.assertIsNone(self.hook(ev, "enforce"))       # still warm
+        os.utime(sub, (time.time() - 1200,) * 2)
+        self.assertIn("151k", self.hook(ev, "enforce")["permissionDecisionReason"])
+        self.assertIsNone(self.hook(ev, "enforce"))       # sent again: allowed
 
     def test_bad_input_is_harmless(self):
-        with tempfile.TemporaryDirectory() as home:
-            env = dict(os.environ, CCTUNE_HOME=home)
-            r = subprocess.run([sys.executable, os.path.join(ROOT, "cctune", "hook.py")],
-                               input="not json", capture_output=True, text=True, env=env)
-            self.assertEqual((r.returncode, r.stdout), (0, ""))
+        for bad in ("not json", "[]", "{}", '{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": 3}'):
+            self.assertIsNone(self.hook(bad, "enforce"))
 
 
 if __name__ == "__main__":

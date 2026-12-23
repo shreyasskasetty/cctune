@@ -4,7 +4,7 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -21,6 +21,11 @@ def _ts(iso):
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
     except (AttributeError, ValueError):
         return None
+
+
+def _scan():
+    with _lock:
+        return store.scan()
 
 
 def subscription(all_details, cfg):
@@ -50,34 +55,25 @@ def subscription(all_details, cfg):
             current[k] = max(live, key=lambda p: p["t"])
     spend = next((r["spend_limit"] for r in reversed(samples) if r.get("spend_limit")), None)
 
-    hourly = Counter()
-    for d in all_details:
-        hourly.update(d["summary"].get("hourly_usd", {}))
+    log = sorted((t, u) for d in all_details for _, t, u in d["turn_log"] if t)
 
     def usd_between(t0, t1):
-        tot = 0.0
-        for h, v in hourly.items():
-            ht = _ts(h + ":30:00Z")
-            if ht is not None and t0 <= ht <= t1:
-                tot += v
-        return tot
+        return sum(u for t, u in log if t0 < t <= t1)
 
-    # API dollars per 1% of a window: spend inside a window / % it rose
+    # API dollars per 1% of a window, from the latest window that rose enough to measure.
+    # The first samples of a window may come from idle sessions with old numbers, so readings
+    # taken within two minutes of each other count as one, at the highest value.
     per_pct = {}
     for k, pts in series.items():
         by_window = {}
         for p in pts:
             by_window.setdefault(p.get("resets_at"), []).append(p)
-        best = None
-        for w, ps in by_window.items():
-            ps.sort(key=lambda p: p["t"])
-            dp = ps[-1]["pct"] - ps[0]["pct"]
-            if dp >= 3:
-                u = usd_between(ps[0]["t"], ps[-1]["t"])
-                if u > 0 and (best is None or dp > best["pct_delta"]):
-                    best = {"usd_per_pct": u / dp, "pct_delta": dp, "usd": u, "window_resets_at": w}
-        if best:
-            per_pct[k] = best
+        for w, ps in sorted(by_window.items(), key=lambda x: x[0] or 0):
+            start = max((p for p in ps if p["t"] <= ps[0]["t"] + 120), key=lambda p: (p["pct"], p["t"]))
+            end = min((p for p in ps if p["pct"] == ps[-1]["pct"]), key=lambda p: p["t"])
+            dp, u = end["pct"] - start["pct"], usd_between(start["t"], end["t"])
+            if dp >= 5 and u > 0:  # percentages are whole numbers: below 5 points the error is too large
+                per_pct[k] = {"usd_per_pct": u / dp, "pct_delta": dp, "usd": u, "error": 1 / dp}
 
     hits = {}
     for d in all_details:
@@ -91,24 +87,18 @@ def subscription(all_details, cfg):
     hit_rows = sorted(({**e, "sessions": sorted(e["sessions"])} for e in hits.values()),
                       key=lambda e: e["first"], reverse=True)
 
-    def spent_since(days):
-        cut = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H")
-        return sum(v for h, v in hourly.items() if h >= cut)
-
-    month_start = datetime.now().astimezone().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    month_cut = month_start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")
+    month = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     return {
         "series": series, "current": current, "spend_limit": spend, "per_pct": per_pct,
         "limit_hits": hit_rows[:50], "n_samples": len(samples),
-        "api_usd_7d": spent_since(7), "api_usd_30d": spent_since(30),
-        "api_usd_month": sum(v for h, v in hourly.items() if h >= month_cut),
+        "api_usd_7d": usd_between(now - 7 * 86400, now), "api_usd_30d": usd_between(now - 30 * 86400, now),
+        "api_usd_month": usd_between(month, now),
         "plan": cfg.get("subscription"),
     }
 
 
 def build_data(since_days=None):
-    with _lock:
-        all_details = store.scan()
+    all_details = _scan()
     if since_days:
         cut = time.time() - since_days * 86400
         details = [d for d in all_details if (_ts(d["summary"]["end"] or "") or 0) >= cut]
@@ -130,7 +120,7 @@ def build_data(since_days=None):
         "subscription": subscription(all_details, cfg),
         "workflows": [{"name": k, "runs": v} for k, v in workflows.most_common()],
         "interventions": store.interventions(300),
-        "config": {"weights": cfg["weights"], "mode": cfg["mode"], "subscription": cfg.get("subscription"),
+        "config": {"mode": cfg["mode"], "subscription": cfg.get("subscription"),
                    "statusline": _statusline_installed()},
     }
 
@@ -173,14 +163,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(data)
             if u.path == "/api/session":
                 sid = q.get("id", [""])[0]
-                details = store.scan()
-                for d in details:
+                for d in _scan():
                     if d["summary"]["id"] == sid:
-                        return self._json(d)
+                        return self._json({k: v for k, v in d.items() if k != "turn_log"})
                 return self._json({"error": "not found"}, 404)
             if u.path == "/api/workflow":
                 name = q.get("name", [""])[0]
-                rep = workflow_report(store.scan(), name)
+                rep = workflow_report(_scan(), name, marks=store.marks())
                 rep["prompt"] = improve_prompt(rep)
                 return self._json(rep)
         except Exception as e:  # keep the dashboard up
