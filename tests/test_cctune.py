@@ -397,6 +397,34 @@ class HookTest(TempCase):
         self.assertIn("151k", self.hook(ev, "enforce")["permissionDecisionReason"])
         self.assertIsNone(self.hook(ev, "enforce"))       # sent again: allowed
 
+    def test_advise_blocks_only_waking_an_idle_agent(self):
+        tr = self.session([asst("m", usage())])
+        sub = os.path.join(tr[:-6], "subagents", "agent-abc.jsonl")
+        write(sub, [asst("a", usage(150_000, 1_000))])
+        os.utime(sub, (time.time() - 1200,) * 2)
+        ev = self.ev("SendMessage", {"to": "abc", "message": "next round"}, transcript_path=tr)
+        out = self.hook(ev, "advise")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("send the same message again", out["permissionDecisionReason"])
+        self.assertIsNone(self.hook(ev, "advise"))        # sent again: allowed
+        self.file("big.md", "some line of text\n" * 2000)
+        inp = {"command": "cat big.md"}
+        self.assertIsNone(self.hook(self.ev("Bash", inp), "advise"))
+        self.assertNotIn("retry", self.hook(self.ev("Bash", inp, "Post"), "advise")["additionalContext"])
+        self.assertIn("retry", self.hook(self.ev("Bash", inp, session_id="s2"), "enforce")["permissionDecisionReason"])
+
+    def test_output_saved_to_a_file_is_not_flagged(self):
+        self.file("big.md", "some line of text\n" * 2000)
+        big = {"stdout": "x" * 30_000}
+        saved = {**big, "persistedOutputPath": "/tmp/out.txt", "persistedOutputSize": 50_000}
+        for cmd in ("cat big.md", "git diff"):
+            pre, post = self.ev("Bash", {"command": cmd}), self.ev("Bash", {"command": cmd}, "Post")
+            self.assertIsNone(self.hook(pre, "advise"))
+            self.assertIsNone(self.hook({**post, "tool_response": saved}, "advise"))
+            self.assertIsNone(self.hook(pre, "advise"))
+            hint = self.hook({**post, "tool_response": big}, "advise")["additionalContext"]
+            self.assertNotIn("already ran", hint)         # the first output never reached the context
+
     def test_bad_input_is_harmless(self):
         for bad in ("not json", "[]", "{}", '{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": 3}'):
             self.assertIsNone(self.hook(bad, "enforce"))

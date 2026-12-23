@@ -40,7 +40,7 @@ cctune reads the transcripts Claude Code already writes (`~/.claude/projects/**/
 1. **Measures** what each session, agent and day cost at API list prices, how context grows, and what each tool result costs while it stays in context.
 2. **Finds waste**: context written to the cache a second time because the cache had expired (the largest item in our own multi-agent runs), repeated reads, oversized dumps, and files that several subagents read. Measured waste and upper-bound estimates are reported separately.
 3. **Suggests config changes** per workflow (skill), with dollar amounts and risk. It can export them as a prompt for Claude Code to apply.
-4. **Intervenes live** with an optional hook. The hook nudges a running agent, or in enforce mode blocks a wasteful call once; a retry always goes through.
+4. **Intervenes live** with an optional hook. The hook nudges a running agent. It can also block a wasteful call once; a retry always goes through.
 5. **Tracks improvement**: mark a change, then compare cost and quality signals of the runs before and after it.
 
 No dependencies. Python 3.9+ stdlib only. Everything stays on your machine ([privacy](https://github.com/shreyasskasetty/cctune/blob/main/PRIVACY.md)).
@@ -96,7 +96,7 @@ cctune install-hooks --uninstall
 | mode | effect on the agent |
 |---|---|
 | `shadow` (default) | none: only logs what it would have done, shown under "Live hook activity" |
-| `advise` | after a wasteful call, adds a short hint to the agent's context (PostToolUse `additionalContext`) |
+| `advise` | after a wasteful call, adds a short hint to the agent's context (PostToolUse `additionalContext`). Exception: `stale_resume` is denied **once**, because after the call the money is already spent |
 | `enforce` | denies a wasteful call **once** with an explanation; an identical retry is always allowed |
 
 | rule | fires when |
@@ -106,6 +106,8 @@ cctune install-hooks --uninstall
 | `large_read` | whole files of more than about 6k tokens are read |
 | `transcript_read` | a raw session transcript is read (hint only, never blocked) |
 | `big_output` | a command printed more than about 8k tokens (hint only) |
+
+Output that Claude Code saved to a file is not flagged: the agent saw only a short preview.
 
 Commands that do more than read are never blocked. Each agent has its own record. If you installed the hook before `stale_resume` existed, run `cctune install-hooks` again to add the `SendMessage` matcher.
 

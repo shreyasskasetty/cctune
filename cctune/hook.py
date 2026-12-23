@@ -8,7 +8,8 @@ swallowed and the call proceeds untouched.
 Modes (``~/.cctune/config.json`` "mode", or env CCTUNE_MODE):
   off      do nothing
   shadow   only log what it would do (default; zero effect on the agent)
-  advise   after a wasteful call, add a short hint to the agent's context
+  advise   after a wasteful call, add a short hint to the agent's context. Waking
+           a large idle subagent is denied once instead: afterwards is too late
   enforce  deny a wasteful call ONCE with an explanation; an identical retry
            is always allowed, so the agent keeps the final say
 
@@ -31,6 +32,14 @@ STATE_DIR = os.path.join(HOME, "live")
 LOG = os.path.join(HOME, "interventions.jsonl")
 KEYS = os.path.join(HOME, "hook-input-keys.json")
 
+# Denied once even in advise mode: the whole cost is paid by the call itself, so a hint after it saves nothing.
+BLOCK_IN_ADVISE = {"stale_resume"}
+# Added only when a call is denied. After a call that ran, "retry" would make the agent pay twice.
+IF_DENIED = {
+    "stale_resume": " If its full context is needed, send the same message again.",
+    "reread": " If you do need it again, retry the same call.",
+    "large_read": " If you need all of it, retry the same call.",
+}
 
 
 def _cfg():
@@ -164,7 +173,7 @@ def check_pre(st, data, info, cfg):
                 f"cctune: agent {to} has been idle for {found[0]:.0f} minutes, so its 5-minute prompt cache has "
                 f"expired. Messaging it re-writes its whole context (~{found[1] // 1000}k tokens) at the full "
                 "cache-write price. If a short summary of its work is enough, start a fresh agent with that summary "
-                "instead. If its full context is needed, send the same message again.")
+                "instead.")
         return None, None, None
     if not info or not info["paths"]:
         return None, None, None
@@ -179,14 +188,12 @@ def check_pre(st, data, info, cfg):
     if prev and [_mtime(p) for p in paths] == prev["mtimes"] and None not in prev["mtimes"]:
         return sig, "reread", (
             f"cctune: you already ran this exact read {st.d['n'] - prev['n']} tool calls ago and the file has not "
-            "changed since, so its output is still in your context. Reuse it. If you do need it again, retry the "
-            "same call.")
+            "changed since, so its output is still in your context. Reuse it.")
     n = _tokens(info["whole"])
     if n > cfg["large_read_tokens"]:
         return sig, "large_read", (
             f"cctune: this reads about {n // 1000}k tokens of whole files, and every later turn re-reads them from "
-            "cache. If you need only part, use `grep -n` to find it and read that line range. If you need all of it, "
-            "retry the same call.")
+            "cache. When you need only part of a file, use `grep -n` to find it and read that line range.")
     return sig, None, None
 
 
@@ -232,19 +239,25 @@ def handle(data):
             if not rule:
                 return None
             hint_only = rule == "transcript_read"
-            if cfg["mode"] == "enforce" and not hint_only:
+            if (cfg["mode"] == "enforce" and not hint_only) or (cfg["mode"] == "advise" and rule in BLOCK_IN_ADVISE):
                 st.d["denied"].append(sig)
                 log({**base, "rule": rule, "action": "denied", "target": target})
                 return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                                "permissionDecision": "deny",
-                                               "permissionDecisionReason": msg}}
+                                               "permissionDecisionReason": msg + IF_DENIED.get(rule, "")}}
             if cfg["mode"] in ("advise", "enforce"):
                 st.d["pending"][sig] = [rule, msg]
             else:
                 log({**base, "rule": rule, "action": "would_advise" if hint_only else "would_deny", "target": target})
             return None
         if ev == "PostToolUse":  # only fires when the call succeeded
+            resp = data.get("tool_response")
             sig = f"SendMessage|{inp.get('to')}" if tool == "SendMessage" else (info or {}).get("sig")
+            if isinstance(resp, dict) and resp.get("persistedOutputPath"):
+                # Claude Code saved the output to a file and showed the agent only a short preview,
+                # so nothing large entered its context, and reading the file again is not a reread.
+                st.d["pending"].pop(sig, None)
+                return None
             hints = []
             if sig and sig in st.d["pending"]:
                 rule, msg = st.d["pending"].pop(sig)
@@ -253,7 +266,6 @@ def handle(data):
             paths = (info or {}).get("paths")
             if paths and info["pure"]:
                 st.d["reads"][sig] = {"mtimes": [_mtime(p) for p in paths], "n": st.d["n"]}
-            resp = data.get("tool_response")
             text = resp.get("stdout") if isinstance(resp, dict) and isinstance(resp.get("stdout"), str) else \
                 json.dumps(resp or "")
             size = int(len(text) / CHARS_PER_TOKEN)

@@ -10,7 +10,7 @@ PROJECTS_ROOT = os.environ.get("CCTUNE_PROJECTS", os.path.expanduser("~/.claude/
 DEFAULTS = {
     # Your plan, for "API value vs what you pay": e.g. {"name": "Max", "usd_per_month": 100}
     "subscription": None,
-    # Live hook mode: off | shadow (log only) | advise (inject hints) | enforce (deny once)
+    # Live hook mode: off | shadow (log only) | advise (hints; denies stale_resume once) | enforce (deny once)
     "mode": "shadow",
     "large_read_tokens": 6000,   # a whole-file read above this is flagged
     "big_output_tokens": 8000,   # same for other command output

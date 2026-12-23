@@ -23,7 +23,7 @@ CCTUNE_HOME=/tmp/cctune-dev CCTUNE_PROJECTS=/path/to/sample/projects python3 -m 
 2. **The live hook must never hurt the agent.** In `cctune/hook.py`:
    - never raise, and never block on anything slow; it runs on every tool call
    - never return `permissionDecision: "allow"`, which would bypass the user's permission prompts
-   - `enforce` mode may deny a call once, but an identical retry always goes through
+   - `enforce` mode may deny a call once, but an identical retry always goes through. `advise` may do this only for rules in `BLOCK_IN_ADVISE`, where a hint after the call is too late
    - new rules start as `shadow`-only until data shows they are right
 3. **Measure before claiming savings.** "Avoidable" numbers are heuristics, so label them that way. A change that lowers tokens but could lower task quality needs evidence, such as runs compared on the dashboard or, once it exists, the benchmark harness.
 4. **Privacy.** Everything stays on the user's machine. The dashboard binds to `127.0.0.1` only. Don't add telemetry or network calls, and never commit real transcripts. Test fixtures must be synthetic.
