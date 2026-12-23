@@ -2,7 +2,11 @@
 
 [![tests](https://github.com/shreyasskasetty/cctune/actions/workflows/test.yml/badge.svg)](https://github.com/shreyasskasetty/cctune/actions/workflows/test.yml)
 
-Find out what your multi-agent Claude Code setup spends, what to change first, and whether the change worked.
+**See how your Claude Code agents work together, what each one costs, and what to change first.**
+
+![Agent map from cctune: an orchestrator and six kinds of subagent, with each one's cost, rounds of work and observations](https://raw.githubusercontent.com/shreyasskasetty/cctune/main/docs/agent-map.png)
+
+*Six real runs of a coding workflow, $287 at API prices. In 19 of 22 later rounds, waking the old coder agent cost more than a new one should have. Agent names are anonymized. The savings are estimates: we haven't measured a before and after yet.*
 
 ```bash
 uvx --from git+https://github.com/shreyasskasetty/cctune cctune report
@@ -24,7 +28,7 @@ main .........................  33%  $94.17
   The work that followed those verdicts cost $52.97.
 ```
 
-`cctune report --share` leaves out names, titles, paths and text, so you can post it. **Does its top suggestion fit your setup? [Tell us](https://github.com/shreyasskasetty/cctune/issues/new?template=report-feedback.md), right or wrong.** So far the advice is based on few setups.
+`cctune report --share` leaves out names, titles, paths and text, so you can post it. `cctune serve --share` does the same for a dashboard screenshot. **Does its top suggestion fit your setup? [Tell us](https://github.com/shreyasskasetty/cctune/issues/new?template=report-feedback.md), right or wrong.** So far the advice is based on few setups.
 
 cctune reads the transcripts Claude Code already writes (`~/.claude/projects/**/*.jsonl`, including subagent transcripts) and:
 
@@ -34,7 +38,7 @@ cctune reads the transcripts Claude Code already writes (`~/.claude/projects/**/
 4. **Intervenes live** with an optional hook. The hook nudges a running agent, or in enforce mode blocks a wasteful call once; a retry always goes through.
 5. **Tracks improvement**: mark a change, then compare cost and quality signals of the runs before and after it.
 
-No dependencies. Python 3.9+ stdlib only. Everything stays on your machine.
+No dependencies. Python 3.9+ stdlib only. Everything stays on your machine ([privacy](https://github.com/shreyasskasetty/cctune/blob/main/PRIVACY.md)).
 
 ## Install as a Claude Code plugin
 

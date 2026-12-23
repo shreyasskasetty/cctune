@@ -11,9 +11,11 @@ from urllib.parse import parse_qs, urlparse
 
 from . import config, store
 from .analyze import improve_prompt, workflow_report
+from .report import anonymize
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 _lock = threading.Lock()
+_share = False  # `serve --share`: hide everything that could identify the user or their work
 
 
 def _ts(iso):
@@ -25,12 +27,13 @@ def _ts(iso):
 
 def _scan():
     with _lock:
-        return store.scan()
+        details = store.scan()
+    return anonymize(details) if _share else details
 
 
 def subscription(all_details, cfg):
     now = time.time()
-    samples = store.usage_samples()
+    samples = [] if _share else store.usage_samples()
     series = {"five_hour": [], "seven_day": []}
     for r in samples:
         for k in series:
@@ -93,7 +96,7 @@ def subscription(all_details, cfg):
         "limit_hits": hit_rows[:50], "n_samples": len(samples),
         "api_usd_7d": usd_between(now - 7 * 86400, now), "api_usd_30d": usd_between(now - 30 * 86400, now),
         "api_usd_month": usd_between(month, now),
-        "plan": cfg.get("subscription"),
+        "plan": None if _share else cfg.get("subscription"),
     }
 
 
@@ -119,8 +122,8 @@ def build_data(since_days=None):
         "daily_usd": [{"day": k, **v} for k, v in sorted(daily_usd.items())],
         "subscription": subscription(all_details, cfg),
         "workflows": [{"name": k, "runs": v} for k, v in workflows.most_common()],
-        "interventions": store.interventions(300),
-        "config": {"mode": cfg["mode"], "subscription": cfg.get("subscription"),
+        "interventions": [] if _share else store.interventions(300),
+        "config": {"mode": cfg["mode"], "share": _share, "subscription": None if _share else cfg.get("subscription"),
                    "statusline": _statusline_installed()},
     }
 
@@ -169,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "not found"}, 404)
             if u.path == "/api/workflow":
                 name = q.get("name", [""])[0]
-                rep = workflow_report(_scan(), name, marks=store.marks())
+                rep = workflow_report(_scan(), name, marks=[] if _share else store.marks())
                 rep["prompt"] = improve_prompt(rep)
                 return self._json(rep)
         except Exception as e:  # keep the dashboard up
@@ -177,9 +180,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
 
-def serve(port=8765):
+def serve(port=8765, share=False):
+    global _share
+    _share = share
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"cctune dashboard: http://127.0.0.1:{port}  (Ctrl-C to stop)")
+    print(f"cctune dashboard: http://127.0.0.1:{port}  (Ctrl-C to stop)"
+          + ("\nSharing view: names, titles, paths, text and plan details are hidden." if share else ""))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -5,6 +5,7 @@ names, titles, paths or text from the user's work, only counts, costs and generi
 """
 
 import os
+import re
 from collections import defaultdict
 
 from .agentmap import HANDOFF_TOKENS
@@ -29,37 +30,69 @@ def _bar(share, width=20):
     return "█" * max(1 if share > 0.005 else 0, round(share * width))
 
 
-def anonymize(details):
-    """Copies of sessions with everything identifying removed. Built from an allow-list of fields."""
-    roles, flows = {}, {}
+def _public_model(m):
+    """Standard Claude ids pass; anything else (a gateway name, a cloud ARN) could identify someone."""
+    return m if m and re.fullmatch(r"claude-[a-z0-9-]{3,40}", m) else "other model"
 
-    def role(t):
-        if t in BUILTIN_AGENTS:
+
+SUMMARY_FIELDS = ("usd", "waste_usd", "waste_pct", "potential_usd", "potential_pct", "start", "end", "n_agents",
+                  "peak_ctx", "turns", "tokens", "check", "usd_by_kind", "cache_hit", "prompts", "interrupts",
+                  "tool_calls", "tool_errors", "daily", "daily_usd", "live")
+AGENT_FIELDS = ("usd", "waste_usd", "potential_usd", "turns", "peak_ctx", "first_ctx", "flags", "rebuilds", "tokens",
+                "usd_by_kind", "cache_hit", "ctx_series", "compactions", "base_usd")
+ROUND_FIELDS = ("round", "start", "end", "turns", "usd", "ctx_start", "ctx_end", "brief_tokens", "report_tokens",
+                "verdict", "idle_min", "rebuild_usd", "break_even", "saving", "cheaper")
+CARRY_FIELDS = ("tokens", "usd", "kind", "carry_turns")
+
+
+class Anonymizer:
+    """Copies sessions with everything identifying removed. Built from allow-lists: a new field stays out until added."""
+
+    def __init__(self):
+        self.roles, self.flows = {}, {}
+
+    def role(self, t):
+        if t in BUILTIN_AGENTS or t == "session":
             return t
-        if t not in roles:  # keep what kind of agent it is, not its name
+        if t not in self.roles:  # keep what kind of agent it is, not its name
             kind = next((k for words, k in KINDS_OF_ROLE if any(w in t.lower() for w in words)), "role")
-            roles[t] = f"{kind}-{sum(r.startswith(kind + '-') for r in roles.values()) + 1}"
-        return roles[t]
+            self.roles[t] = f"{kind}-{sum(r.startswith(kind + '-') for r in self.roles.values()) + 1}"
+        return self.roles[t]
 
-    out = []
-    for d in details:
+    def flow(self, wf):
+        return wf if wf == "(no skill)" else self.flows.setdefault(wf, f"workflow-{len(self.flows) + 1}")
+
+    def session(self, d, n):
         s = d["summary"]
-        wf = s["workflow"]
-        if wf != "(no skill)":
-            wf = flows.setdefault(wf, f"workflow-{len(flows) + 1}")
-        out.append({
-            "summary": {**{k: s[k] for k in ("usd", "waste_usd", "waste_pct", "potential_usd", "potential_pct", "start",
-                                             "n_agents", "peak_ctx", "turns", "tokens", "check",
-                                             "usd_by_model")},
-                        "id": "", "title": "", "workflow": wf},
-            "agents": [{**{k: a[k] for k in ("usd", "waste_usd", "turns", "peak_ctx", "flags", "rebuilds", "model")},
-                        "type": role(a["type"])} for a in d["agents"]],
-            "findings": [{"rule": f["rule"], "usd": f["usd"]} for f in d["findings"]],
+        by_model = defaultdict(float)
+        for m, v in s["usd_by_model"].items():
+            by_model[_public_model(m)] += v
+        return {
+            "summary": {**{k: s[k] for k in SUMMARY_FIELDS if k in s}, "id": f"session-{n}", "title": f"Session {n}",
+                        "prompt": "", "project": "project", "cwd": "", "workflow": self.flow(s["workflow"]),
+                        "usd_by_model": dict(by_model), "unknown_models": [], "version": "",
+                        "limit_hits": [{k: h.get(k) for k in ("ts", "type", "resets_at", "overage")}
+                                       for h in s.get("limit_hits", [])]},
+            "agents": [{**{k: a[k] for k in AGENT_FIELDS if k in a}, "type": self.role(a["type"]), "agent_id": str(i),
+                        "description": "", "model": _public_model(a["model"]) if a["model"] else a["model"],
+                        "top_carry": [{**{k: c.get(k) for k in CARRY_FIELDS}, "target": "",
+                                       "tool": "MCP tool" if str(c.get("tool")).startswith("mcp__") else c.get("tool")}
+                                      for c in a.get("top_carry", [])]}
+                       for i, a in enumerate(d["agents"])],
+            # Only the text of cache_rebuild findings is free of paths and commands.
+            "findings": [{"rule": f["rule"], "usd": f["usd"], "level": f.get("level"), "minor": f.get("minor"),
+                          "agent": self.role(str(f.get("agent") or "session").split(" (")[0]),
+                          "detail": f.get("detail") if f["rule"] == "cache_rebuild" else ""} for f in d["findings"]],
             "shared_files": [], "file_sizes": {},
-            "rounds": [{**{k: v for k, v in r.items() if k not in ("agent_id", "description")},
-                        "type": role(r["type"]), "by": role(r["by"])} for r in d["rounds"]],
-        })
-    return out
+            "rounds": [{**{k: r[k] for k in ROUND_FIELDS if k in r},
+                        "type": self.role(r["type"]), "by": self.role(r["by"])} for r in d["rounds"]],
+            "turn_log": [["", t, u] for _, t, u in d["turn_log"]],
+        }
+
+
+def anonymize(details):
+    a = Anonymizer()
+    return [a.session(d, n) for n, d in enumerate(details, 1)]
 
 
 def pick_workflow(details):

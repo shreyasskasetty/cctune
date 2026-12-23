@@ -1,7 +1,7 @@
 {
   "name": "cctune",
   "version": "0.1.0",
-  "description": "Observe and tune Claude Code token use: per-session and per-subagent cost, waste detection (rereads, oversized reads, context bloat), a live hook that nudges agents away from waste, and a local dashboard.",
+  "description": "See how your Claude Code agents work together, what each one costs and what to change first. Runs locally: reports, a dashboard and an optional live hook.",
   "author": {
     "name": "Shreyas Kasetty"
   },
@@ -18,5 +18,9 @@
   ],
   "network": {
     "hosts": []
-  }
+  },
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/shreyasskasetty/cctune#readme",
+  "supportUrl": "https://github.com/shreyasskasetty/cctune/issues",
+  "privacyPolicyUrl": "https://github.com/shreyasskasetty/cctune/blob/main/PRIVACY.md"
 }

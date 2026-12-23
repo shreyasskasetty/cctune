@@ -253,6 +253,12 @@ class AgentMapTest(TempCase):
         for word in ("SECRET", "/repo", os.path.basename(self.dir)):
             self.assertNotIn(word, shared)
         self.assertIn("reviewer-1", shared)
+        d["summary"]["usd_by_model"]["arn:aws:SECRET"] = 1.0
+        d["agents"][0]["model"] = "SECRET-gateway"
+        from cctune.report import anonymize
+        blob = json.dumps(anonymize([d]))  # what `serve --share` shows
+        for word in ("SECRET", "/repo", os.path.basename(self.dir), d["summary"]["id"]):
+            self.assertNotIn(word, blob)
         self.assertNotIn("can't be measured", plain)  # both critic reports state a verdict
         self.assertIsNone(build([]))
         solo = analyze_session(*parse_session(self.session([asst("m", usage(0, 9))], sid="solo")))[1]

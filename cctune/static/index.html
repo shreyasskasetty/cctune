@@ -326,6 +326,7 @@ function utilChart(host, series) {
 }
 
 function renderSubscription(d) {
+  $("#subcard").hidden = !!d.config.share; if (d.config.share) return;
   const sub = d.subscription, cur = sub.current, plan = sub.plan;
   const meter = (k, label) => { const c = cur[k]; if (!c) return "";
     const pp = sub.per_pct[k];
