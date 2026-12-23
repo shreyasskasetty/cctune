@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cctune — Claude Code token usage</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f6f4; --surface-1: #ffffff; --border: #e4e4e0;
+  --text-primary: #191919; --text-secondary: #666666; --grid: #ececec;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --seq: #257de0; --seq-soft: #cce3fd;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --border: #2c2c2c;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #2a2a2a;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+    --seq: #338ced; --seq-soft: #0e3d7e;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #111111; --surface-1: #191919; --border: #2c2c2c;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #2a2a2a;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+  --seq: #338ced; --seq-soft: #0e3d7e;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { min-height: 100vh; background: var(--surface-0); color: var(--text-primary);
+  font: 14px/1.45 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--border);
+  background: var(--surface-1); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+header h1 { font-size: 17px; margin: 0 12px 0 0; }
+.muted { color: var(--text-secondary); }
+.small { font-size: 12px; }
+.pill { border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: transparent; color: var(--text-primary); padding: 5px 11px; cursor: pointer; font: inherit; font-size: 13px; }
+.seg button[aria-pressed="true"] { background: var(--text-primary); color: var(--surface-1); }
+button.btn, select { border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary);
+  border-radius: 8px; padding: 5px 11px; font: inherit; font-size: 13px; cursor: pointer; }
+main { padding: 20px 24px 60px; max-width: 1400px; margin: 0 auto; display: grid; gap: 18px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; min-width: 0; }
+.card h2 { font-size: 14px; margin: 0 0 2px; }
+.card .sub { font-size: 12px; color: var(--text-secondary); margin-bottom: 12px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile .v { font-size: 26px; font-weight: 600; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.tile .l { font-size: 12px; color: var(--text-secondary); }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+@media (max-width: 980px) { .row2 { grid-template-columns: 1fr; } }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-primary); margin-bottom: 6px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+svg text { fill: var(--text-secondary); font-size: 11px; }
+svg .axis line, svg .grid line { stroke: var(--grid); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { font-weight: 600; font-size: 12px; color: var(--text-secondary); cursor: pointer; white-space: nowrap; user-select: none; }
+td.n, th.n { text-align: right; }
+tbody tr.click { cursor: pointer; }
+tbody tr.click:hover, tbody tr.sel { background: color-mix(in srgb, var(--seq) 9%, transparent); }
+.scroll { max-height: 460px; overflow: auto; }
+.live { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 6px; }
+.tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.12); z-index: 20; display: none; max-width: 360px; }
+.tip b { font-variant-numeric: tabular-nums; }
+.tip .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+.sugg { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+.sugg h3 { margin: 0 0 4px; font-size: 14px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.sugg ul { margin: 6px 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
+.sugg ul li { word-break: break-all; }
+.badge { font-size: 11px; border-radius: 6px; padding: 1px 7px; border: 1px solid var(--border); white-space: nowrap; }
+.rule { font-family: ui-monospace, Menlo, monospace; font-size: 11px; border: 1px solid var(--border); border-radius: 5px; padding: 0 5px; }
+code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.trunc { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mult { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.mult .m { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.mult .m .t { font-size: 12px; display: flex; justify-content: space-between; gap: 6px; }
+.empty { color: var(--text-secondary); padding: 20px 0; text-align: center; }
+.status-ok { color: var(--good); } .status-warn { color: var(--serious); }
+#detail[hidden] { display: none; }
+.meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.meter { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.meter .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.meter .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.meter .track { height: 8px; border-radius: 4px; background: var(--grid); margin: 8px 0 6px; overflow: hidden; }
+.meter .fill { height: 100%; border-radius: 4px; background: var(--seq); }
+.meter.hot .fill { background: var(--serious); }
+.callout { border: 1px dashed var(--border); border-radius: 10px; padding: 12px 14px; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+<header>
+  <h1>cctune</h1>
+  <span class="muted small">Claude Code token usage, waste and tuning</span>
+  <span style="flex:1"></span>
+  <span class="pill" id="mode" title="Live hook mode. Change with: cctune mode shadow|advise|enforce|off">hook: …</span>
+  <div class="seg" id="range" role="group" aria-label="Date range">
+    <button data-d="7">7d</button><button data-d="30" aria-pressed="true">30d</button><button data-d="90">90d</button><button data-d="all">All</button>
+  </div>
+  <button class="btn" id="refresh" title="Rescan transcripts">Refresh</button>
+  <button class="btn" id="theme" title="Toggle light/dark">◐</button>
+</header>
+<main>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card" id="subcard">
+    <h2>Subscription</h2>
+    <div class="sub" id="subsub">Plan limits from Claude Code, and what your usage would cost at API list prices</div>
+    <div class="meters" id="meters"></div>
+    <div class="row2">
+      <div>
+        <div class="small" style="margin-bottom:4px">Limit used over time</div>
+        <div class="legend" id="ulegend"></div>
+        <div id="uchart"></div>
+      </div>
+      <div>
+        <div class="small" style="margin-bottom:6px">Times you hit a limit <span class="muted">(from blocked requests in your transcripts)</span></div>
+        <div class="scroll" id="hits" style="max-height:260px"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Daily usage</h2>
+    <div class="sub" id="unitnote">API-equivalent cost by token kind, at list prices per model (cache writes priced by their 5-minute or 1-hour TTL)</div>
+    <div class="legend" id="dlegend"></div>
+    <div id="daily"></div>
+    <button class="btn small" id="dtable-toggle" style="margin-top:8px">Show table</button>
+    <div id="dtable" hidden class="scroll" style="margin-top:8px"></div>
+  </section>
+
+  <section class="card">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <h2 style="margin:0">Workflow</h2>
+      <select id="wf"></select>
+      <span class="muted small" id="wfmeta"></span>
+    </div>
+    <div class="sub">Each dot is one run. Lower is better. Click a dot to open that session.</div>
+    <div class="row2">
+      <div><div class="small" style="margin-bottom:4px">API-equivalent cost per run</div><div id="wtrend"></div></div>
+      <div><div class="small" style="margin-bottom:4px">Estimated avoidable share per run</div><div id="atrend"></div></div>
+    </div>
+    <div class="row2" style="margin-top:14px">
+      <div>
+        <h2>Agents in this workflow <span class="muted small">(last 12 runs)</span></h2>
+        <div class="scroll" id="wagents"></div>
+      </div>
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+          <h2 style="margin:0">Suggested changes</h2><span style="flex:1"></span>
+          <button class="btn small" id="copyprompt" title="Copy a prompt that asks Claude Code to apply these changes">Copy improve prompt</button>
+        </div>
+        <div id="sugg"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="detail" hidden>
+    <div style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap">
+      <h2 id="dtitle" style="margin:0"></h2><span class="muted small" id="dmeta"></span>
+      <span style="flex:1"></span><button class="btn small" id="dclose">Close</button>
+    </div>
+    <div class="row2" style="margin-top:12px">
+      <div>
+        <div class="small" style="margin-bottom:6px">API-equivalent cost by agent <span class="muted">(light part = estimated avoidable)</span></div>
+        <div id="dagents"></div>
+      </div>
+      <div>
+        <div class="small" style="margin-bottom:6px">Findings</div>
+        <div class="scroll" id="dfind" style="max-height:300px"></div>
+      </div>
+    </div>
+    <div class="small" style="margin:14px 0 6px">Context size per turn, by agent <span class="muted">(each turn re-reads the whole context; compactions reset it)</span></div>
+    <div class="mult" id="dctx"></div>
+    <div class="small" style="margin:14px 0 6px">Most expensive tool results <span class="muted">(tokens × turns they stayed in context)</span></div>
+    <div class="scroll" id="dcarry" style="max-height:320px"></div>
+  </section>
+
+  <section class="card">
+    <h2>Sessions</h2>
+    <div class="sub">Click a row for its breakdown. <span class="live"></span>active in the last 5 minutes.</div>
+    <div class="scroll" id="sessions" style="max-height:560px"></div>
+  </section>
+
+  <section class="card">
+    <h2>Live hook activity</h2>
+    <div class="sub" id="ivsub"></div>
+    <div class="scroll" id="iv"></div>
+  </section>
+</main>
+<div class="tip" id="tip"></div>
+</div>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt = n => { n = +n || 0; const a = Math.abs(n);
+  return a >= 1e9 ? (n/1e9).toFixed(1)+"B" : a >= 1e6 ? (n/1e6).toFixed(1)+"M" : a >= 1e3 ? (n/1e3).toFixed(a >= 1e4 ? 0 : 1)+"k" : n.toFixed(0); };
+const pct = x => (x*100).toFixed(x < 0.1 && x > 0 ? 1 : 0) + "%";
+const css = v => getComputedStyle($(".viz-root")).getPropertyValue(v).trim();
+const day = ts => ts ? new Date(ts).toLocaleDateString(undefined, {month:"short", day:"numeric"}) : "";
+const dt = ts => ts ? new Date(ts).toLocaleString(undefined, {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit"}) : "";
+let STATE = { days: "30", data: null, wf: null, sel: null, sort: ["start", -1], usd: null };
+const KINDS = [["cache_read","Cache read","--series-1"],["cache_write","Cache write","--series-2"],
+               ["output","Output","--series-3"],["input","Input (uncached)","--series-4"]];
+const usd = v => { v = +v || 0; if (v === 0) return "$0"; return v >= 1000 ? "$" + (v/1000).toFixed(1) + "k" : v >= 100 ? "$" + v.toFixed(0) : v >= 1 ? "$" + v.toFixed(2) : "$" + v.toFixed(3); };
+const money = () => "";
+const left = ts => { const s = ts - Date.now()/1000; if (s <= 0) return "reset";
+  const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return s < 86400 ? `${h}h ${String(m).padStart(2,"0")}m` : new Date(ts*1000).toLocaleString(undefined, {weekday:"short", hour:"numeric"}); };
+
+// ---------- tooltip
+const tip = $("#tip");
+function showTip(e, html) { tip.innerHTML = html; tip.style.display = "block";
+  const r = tip.getBoundingClientRect(); let x = e.clientX + 14, y = e.clientY + 14;
+  if (x + r.width > innerWidth - 8) x = e.clientX - r.width - 14; if (y + r.height > innerHeight - 8) y = e.clientY - r.height - 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px"; }
+const hideTip = () => tip.style.display = "none";
+
+// ---------- svg helpers
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {}, parent) { const n = document.createElementNS(NS, tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]); if (parent) parent.appendChild(n); return n; }
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); const f = v / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p; }
+function topRounded(x, y, w, h, r) { r = Math.min(r, w/2, h); if (h <= 0) return "";
+  return `M${x},${y+h}V${y+r}Q${x},${y} ${x+r},${y}H${x+w-r}Q${x+w},${y} ${x+w},${y+r}V${y+h}Z`; }
+function yAxis(svg, H, M, W, max, fmtY) {
+  const g = el("g", {class: "grid"}, svg);
+  for (let i = 0; i <= 4; i++) { const v = max * i / 4, y = M.t + (H - M.t - M.b) * (1 - i/4);
+    el("line", {x1: M.l, x2: W - M.r, y1: y, y2: y}, g);
+    const t = el("text", {x: M.l - 6, y: y + 4, "text-anchor": "end"}, g); t.textContent = fmtY(v); }
+}
+
+function stackedBars(host, rows, keys, fmtV = fmt) {
+  host.innerHTML = ""; if (!rows.length) { host.innerHTML = '<div class="empty">No usage in this range.</div>'; return; }
+  const W = host.clientWidth || 800, H = 240, M = {t: 10, r: 8, b: 26, l: 48};
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Daily weighted token usage, stacked by token kind"}, host);
+  const tot = r => keys.reduce((s, k) => s + r[k[0]], 0);
+  const max = niceMax(Math.max(...rows.map(tot)));
+  yAxis(svg, H, M, W, max, fmtV);
+  const iw = W - M.l - M.r, bw = iw / rows.length, barW = Math.max(2, Math.min(36, bw * 0.72));
+  const sy = v => (H - M.t - M.b) * v / max;
+  const every = Math.ceil(rows.length / Math.floor(iw / 56));
+  rows.forEach((r, i) => {
+    const x = M.l + i * bw + (bw - barW) / 2; let y = H - M.b;
+    const segs = keys.filter(k => r[k[0]] > 0); const g = el("g", {}, svg);
+    segs.forEach((k, j) => { const h = sy(r[k[0]]); const gap = j < segs.length - 1 && h > 3 ? 2 : 0; y -= h;
+      const isTop = j === segs.length - 1;
+      if (isTop) el("path", {d: topRounded(x, y, barW, h, 4), fill: css(k[2])}, g);
+      else el("rect", {x, y: y + gap, width: barW, height: Math.max(0, h - gap), fill: css(k[2])}, g); });
+    if (i % every === 0) { const t = el("text", {x: x + barW/2, y: H - 8, "text-anchor": "middle"}, svg); t.textContent = day(r.day + "T12:00:00"); }
+    const hit = el("rect", {x: M.l + i * bw, y: M.t, width: bw, height: H - M.t - M.b, fill: "transparent"}, svg);
+    hit.addEventListener("mousemove", e => showTip(e, `<div style="margin-bottom:4px"><b>${esc(day(r.day+"T12:00:00"))}</b> · ${fmtV(tot(r))}</div>` +
+      keys.map(k => `<div><span class="sw" style="background:${css(k[2])}"></span>${k[1]}: <b>${fmtV(r[k[0]])}</b></div>`).join("")));
+    hit.addEventListener("mouseleave", hideTip);
+  });
+}
+
+function lineChart(host, pts, {fmtY, max, onClick, label}) {
+  host.innerHTML = ""; if (!pts.length) { host.innerHTML = '<div class="empty">No runs yet.</div>'; return; }
+  const W = host.clientWidth || 500, H = 200, M = {t: 12, r: 28, b: 26, l: 48};
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": label}, host);
+  max = max ?? niceMax(Math.max(...pts.map(p => p.y)));
+  yAxis(svg, H, M, W, max, fmtY);
+  const iw = W - M.l - M.r, ih = H - M.t - M.b;
+  const sx = i => M.l + (pts.length === 1 ? iw / 2 : iw * i / (pts.length - 1)), sy = v => M.t + ih * (1 - v / max);
+  if (pts.length > 1) el("path", {d: pts.map((p, i) => (i ? "L" : "M") + sx(i) + "," + sy(p.y)).join(""), fill: "none",
+    stroke: css("--seq"), "stroke-width": 2, "stroke-linejoin": "round"}, svg);
+  const every = Math.ceil(pts.length / Math.max(1, Math.floor(iw / 70)));
+  pts.forEach((p, i) => { if (i % every === 0 || i === pts.length - 1) { const t = el("text", {x: sx(i), y: H - 8, "text-anchor": "middle"}, svg); t.textContent = day(p.start); } });
+  const cross = el("line", {y1: M.t, y2: H - M.b, stroke: css("--text-secondary"), "stroke-dasharray": "3 3", opacity: 0}, svg);
+  const dots = pts.map((p, i) => el("circle", {cx: sx(i), cy: sy(p.y), r: 4, fill: css("--seq"), stroke: css("--surface-1"), "stroke-width": 2}, svg));
+  const last = pts[pts.length - 1];
+  const lt = el("text", {x: sx(pts.length - 1) - 6, y: sy(last.y) - 9, "text-anchor": "end", style: "fill:var(--text-primary)"}, svg); lt.textContent = fmtY(last.y);
+  const hit = el("rect", {x: M.l, y: M.t, width: iw, height: ih, fill: "transparent", style: "cursor:pointer"}, svg);
+  const near = e => { const x = e.clientX - svg.getBoundingClientRect().left; let b = 0;
+    pts.forEach((p, i) => { if (Math.abs(sx(i) - x) < Math.abs(sx(b) - x)) b = i; }); return b; };
+  hit.addEventListener("mousemove", e => { const i = near(e), p = pts[i];
+    cross.setAttribute("x1", sx(i)); cross.setAttribute("x2", sx(i)); cross.setAttribute("opacity", 1);
+    dots.forEach((d, j) => d.setAttribute("r", j === i ? 6 : 4));
+    showTip(e, `<b>${esc(dt(p.start))}</b><div class="trunc" style="max-width:320px">${esc(p.title)}</div>${p.tipExtra}`); });
+  hit.addEventListener("mouseleave", () => { hideTip(); cross.setAttribute("opacity", 0); dots.forEach(d => d.setAttribute("r", 4)); });
+  hit.addEventListener("click", e => onClick && onClick(pts[near(e)]));
+}
+
+function utilChart(host, series) {
+  host.innerHTML = "";
+  const S = [["five_hour", "5-hour window", "--series-1"], ["seven_day", "7-day window", "--series-2"]].filter(s => (series[s[0]] || []).length);
+  $("#ulegend").innerHTML = S.map(s => `<span><i style="background:var(${s[2]})"></i>${s[1]}</span>`).join("");
+  if (!S.length) { host.innerHTML = '<div class="empty">No samples yet.</div>'; return; }
+  const all = S.flatMap(s => series[s[0]]); const t0 = Math.min(...all.map(p => p.t)), t1 = Math.max(...all.map(p => p.t), t0 + 3600);
+  const W = host.clientWidth || 500, H = 200, M = {t: 12, r: 40, b: 26, l: 40};
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Plan limit used over time"}, host);
+  yAxis(svg, H, M, W, 100, v => v.toFixed(0) + "%");
+  const iw = W - M.l - M.r, ih = H - M.t - M.b, sx = t => M.l + iw * (t - t0) / (t1 - t0), sy = v => M.t + ih * (1 - Math.min(100, v) / 100);
+  for (let i = 0; i <= 3; i++) { const t = t0 + (t1 - t0) * i / 3; const tx = el("text", {x: sx(t), y: H - 8, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle"}, svg);
+    tx.textContent = new Date(t*1000).toLocaleString(undefined, {month: "short", day: "numeric", hour: "numeric"}); }
+  S.forEach(s => { const pts = series[s[0]];
+    // break the line where a window resets
+    let d = ""; pts.forEach((p, i) => { d += (i && pts[i-1].resets_at === p.resets_at ? "L" : "M") + sx(p.t) + "," + sy(p.pct); });
+    el("path", {d, fill: "none", stroke: css(s[2]), "stroke-width": 2, "stroke-linejoin": "round"}, svg);
+    const last = pts[pts.length - 1]; el("circle", {cx: sx(last.t), cy: sy(last.pct), r: 4, fill: css(s[2]), stroke: css("--surface-1"), "stroke-width": 2}, svg);
+    const lt = el("text", {x: sx(last.t) + 7, y: sy(last.pct) + 4, style: "fill:var(--text-primary)"}, svg); lt.textContent = last.pct.toFixed(0) + "%"; });
+  const cross = el("line", {y1: M.t, y2: H - M.b, stroke: css("--text-secondary"), "stroke-dasharray": "3 3", opacity: 0}, svg);
+  const hit = el("rect", {x: M.l, y: M.t, width: iw, height: ih, fill: "transparent"}, svg);
+  hit.addEventListener("mousemove", e => { const t = t0 + (e.clientX - svg.getBoundingClientRect().left - M.l) / iw * (t1 - t0);
+    cross.setAttribute("x1", sx(t)); cross.setAttribute("x2", sx(t)); cross.setAttribute("opacity", 1);
+    const rows = S.map(s => { const ps = series[s[0]].filter(p => p.t <= t); const p = ps[ps.length - 1];
+      return p ? `<div><span class="sw" style="background:${css(s[2])}"></span>${s[1]}: <b>${p.pct.toFixed(1)}%</b></div>` : ""; }).join("");
+    showTip(e, `<b>${esc(new Date(t*1000).toLocaleString())}</b>${rows}`); });
+  hit.addEventListener("mouseleave", () => { hideTip(); cross.setAttribute("opacity", 0); });
+}
+
+function renderSubscription(d) {
+  const sub = d.subscription, cur = sub.current, plan = sub.plan;
+  const meter = (k, label) => { const c = cur[k]; if (!c) return "";
+    const pp = sub.per_pct[k];
+    return `<div class="meter ${c.pct >= 80 ? "hot" : ""}"><div class="top"><span class="small">${label}</span><span class="small muted">resets in ${esc(left(c.resets_at))}</span></div>
+      <div class="v">${c.pct.toFixed(0)}%${c.pct >= 80 ? ' <span class="small status-warn">▲ near limit</span>' : ""}</div>
+      <div class="track"><div class="fill" style="width:${Math.min(100, c.pct)}%"></div></div>
+      <div class="small muted">${pp ? `≈ ${usd(pp.usd_per_pct)} of API value per 1% · full window ≈ ${usd(pp.usd_per_pct * 100)}` : "updated " + esc(new Date(c.t*1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}))}</div></div>`; };
+  const value = plan && plan.usd_per_month
+    ? `<div class="meter"><div class="top"><span class="small">API value this month vs your plan</span><span class="small muted">${esc(plan.name || "")} ${usd(plan.usd_per_month)}/mo</span></div>
+       <div class="v">${(sub.api_usd_month / plan.usd_per_month).toFixed(1)}×</div><div class="small muted">${usd(sub.api_usd_month)} at API list prices so far this month · ${usd(sub.api_usd_30d)} in the last 30 days</div></div>`
+    : `<div class="meter"><div class="top"><span class="small">API-equivalent usage</span></div><div class="v">${usd(sub.api_usd_month)}</div>
+       <div class="small muted">this month · ${usd(sub.api_usd_7d)} last 7 days · set your plan price to compare: <code>cctune plan --name Max --usd 100</code></div></div>`;
+  let html = meter("five_hour", "5-hour limit") + meter("seven_day", "Weekly limit") + value;
+  if (sub.spend_limit) { const s = sub.spend_limit; html += `<div class="meter"><div class="top"><span class="small">Spend limit</span></div><div class="v">${(+s.pct).toFixed(0)}%</div><div class="small muted">${s.used_usd != null ? usd(s.used_usd) + " of " + usd(s.limit_usd) + " " + esc(s.period || "") : ""}</div></div>`; }
+  $("#meters").innerHTML = html;
+  if (!sub.n_samples) $("#meters").insertAdjacentHTML("afterbegin", `<div class="callout" style="grid-column:1/-1">${d.config.statusline
+      ? "The cctune status line is installed. Samples appear after your next Claude message."
+      : "No plan-usage samples yet. Claude Code shares 5-hour and weekly limit usage only with status line scripts. Enable it with <code>python3 -m cctune install-statusline</code>."}</div>`);
+  utilChart($("#uchart"), sub.series);
+  $("#hits").innerHTML = sub.limit_hits.length ? `<table><thead><tr><th>Limit</th><th>First blocked</th><th class="n">Blocked requests</th><th>Reset</th><th>Sessions</th></tr></thead><tbody>` +
+    sub.limit_hits.map(h => `<tr><td>${h.type === "seven_day" ? "Weekly" : h.type === "five_hour" ? "5-hour" : esc(h.type)}</td><td>${esc(dt(h.first))}</td><td class="n">${h.blocked}</td>
+      <td>${h.resets_at ? esc(new Date(h.resets_at*1000).toLocaleString(undefined, {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"})) : ""}</td>
+      <td><div class="trunc" style="max-width:240px" title="${esc(h.sessions.join(", "))}">${esc(h.sessions.join(", "))}</div></td></tr>`).join("") + "</tbody></table>"
+    : '<div class="empty">No limit hits recorded.</div>';
+}
+
+function sparkline(host, series, compactions) {
+  const W = host.clientWidth || 200, H = 54; const svg = el("svg", {width: W, height: H}, host);
+  if (series.length < 2) return; const max = Math.max(...series);
+  const sx = i => 2 + (W - 4) * i / (series.length - 1), sy = v => H - 3 - (H - 8) * v / max;
+  el("path", {d: series.map((v, i) => (i ? "L" : "M") + sx(i) + "," + sy(v)).join("") + `L${sx(series.length-1)},${H}L${sx(0)},${H}Z`,
+    fill: css("--seq-soft"), opacity: .55}, svg);
+  el("path", {d: series.map((v, i) => (i ? "L" : "M") + sx(i) + "," + sy(v)).join(""), fill: "none", stroke: css("--seq"), "stroke-width": 2}, svg);
+  el("line", {x1: 0, x2: W, y1: sy(150000), y2: sy(150000), stroke: css("--serious"), "stroke-dasharray": "2 3", opacity: max > 150000 ? .9 : 0}, svg);
+}
+
+// ---------- rendering
+function renderTiles(d) {
+  const S = d.sessions, w = S.reduce((s, x) => s + x.weighted, 0), av = S.reduce((s, x) => s + x.avoidable, 0);
+  const cr = S.reduce((s, x) => s + (x.tokens.cache_read || 0), 0), all = S.reduce((s, x) => s + (x.tokens.cache_read || 0) + (x.tokens.cache_write || 0) + (x.tokens.input || 0), 0);
+  const live = S.filter(s => s.live).length;
+  const u = S.reduce((s, x) => s + (x.usd || 0), 0), au = S.reduce((s, x) => s + (x.avoidable_usd || 0), 0);
+  const tiles = [[S.length, "sessions"], [usd(u), "API-equivalent cost"],
+    [pct(w ? av / w : 0), "estimated avoidable (" + usd(au) + ")"], [pct(all ? cr / all : 0), "cache hit ratio"],
+    [fmt(Math.max(0, ...S.map(s => s.peak_ctx))), "largest context seen"], [live, "active now"]];
+  $("#tiles").innerHTML = tiles.map(t => `<div class="card tile"><div class="v">${t[0]}</div><div class="l">${t[1]}</div></div>`).join("");
+}
+
+function renderDaily(d) {
+  const raw = Object.fromEntries(d.daily.map(r => [r.day, r]));
+  const rows = d.daily_usd.map(r => ({day: r.day, cache_read: r.cache_read||0, cache_write: r.cache_write||0,
+    output: r.output||0, input: r.input||0, raw: raw[r.day] || {}}));
+  $("#dlegend").innerHTML = KINDS.map(k => `<span><i style="background:var(${k[2]})"></i>${k[1]}</span>`).join("");
+  stackedBars($("#daily"), rows, KINDS, usd);
+  $("#dtable").innerHTML = `<table><thead><tr><th>Day</th>${KINDS.map(k => `<th class="n">${k[1]} (raw)</th>`).join("")}<th class="n">API cost</th></tr></thead><tbody>` +
+    rows.slice().reverse().map(r => `<tr><td>${r.day}</td>${KINDS.map(k => `<td class="n">${fmt(r.raw[k[0]]||0)}</td>`).join("")}<td class="n">${usd(KINDS.reduce((s,k)=>s+r[k[0]],0))}</td></tr>`).join("") + "</tbody></table>";
+}
+
+const COLS = [["start","Started"],["project","Project"],["workflow","Workflow"],["title","Title"],["n_agents","Agents","n"],
+  ["turns","Turns","n"],["usd","API cost","n"],["avoidable_pct","Avoidable","n"],["peak_ctx","Peak ctx","n"],["cache_hit","Cache hit","n"]];
+function renderSessions(d) {
+  const [k, dir] = STATE.sort;
+  const S = d.sessions.slice().sort((a, b) => (a[k] > b[k] ? 1 : a[k] < b[k] ? -1 : 0) * dir);
+  if (!S.length) { $("#sessions").innerHTML = '<div class="empty">No sessions in this range.</div>'; return; }
+  $("#sessions").innerHTML = `<table><thead><tr>${COLS.map(c => `<th class="${c[2]||""}" data-k="${c[0]}">${c[1]}${k===c[0]?(dir>0?" ↑":" ↓"):""}</th>`).join("")}</tr></thead><tbody>` +
+    S.map(s => `<tr class="click ${STATE.sel===s.id?"sel":""}" data-id="${s.id}"><td>${s.live?'<span class="live" title="active"></span>':""}${esc(dt(s.start))}</td><td>${esc(s.project)}</td>
+      <td>${esc(s.workflow)}</td><td><div class="trunc" title="${esc(s.prompt||s.title)}">${esc(s.title)}</div></td><td class="n">${s.n_agents}</td><td class="n">${s.turns}</td>
+      <td class="n">${usd(s.usd)}</td><td class="n">${pct(s.avoidable_pct)}</td><td class="n">${fmt(s.peak_ctx)}</td><td class="n">${pct(s.cache_hit)}</td></tr>`).join("") + "</tbody></table>";
+  $("#sessions").querySelectorAll("th").forEach(th => th.onclick = () => { const kk = th.dataset.k; STATE.sort = [kk, STATE.sort[0] === kk ? -STATE.sort[1] : -1]; renderSessions(STATE.data); });
+  $("#sessions").querySelectorAll("tr.click").forEach(tr => tr.onclick = () => openSession(tr.dataset.id));
+}
+
+function renderIv(d) {
+  const iv = d.interventions;
+  const counts = {}; iv.forEach(r => counts[r.action] = (counts[r.action] || 0) + 1);
+  $("#mode").textContent = "hook: " + d.config.mode;
+  $("#ivsub").innerHTML = iv.length ? `Last ${iv.length} events · ` + Object.entries(counts).map(([a, n]) => `${esc(a)} ${n}`).join(" · ") +
+    (d.config.mode === "shadow" ? ' · <span class="muted">shadow mode: only logged, agents are not affected</span>' : "")
+    : 'No hook events yet. Install with <code>python3 -m cctune install-hooks</code> (starts in shadow mode: logs only).';
+  $("#iv").innerHTML = iv.length ? `<table><thead><tr><th>Time</th><th>Rule</th><th>Action</th><th>Agent</th><th>Project</th><th>Target</th></tr></thead><tbody>` +
+    iv.slice(0, 200).map(r => `<tr><td>${esc((r.ts||"").replace("T"," "))}</td><td><span class="rule">${esc(r.rule)}</span></td><td>${esc(r.action)}</td>
+    <td>${esc(r.agent_type || r.agent || "")}</td><td>${esc((r.cwd||"").split("/").pop())}</td><td><div class="trunc mono" title="${esc(r.target)}">${esc(r.target)}</div></td></tr>`).join("") + "</tbody></table>" : "";
+}
+
+async function renderWorkflow(name) {
+  STATE.wf = name; if (!name) return;
+  const rep = await (await fetch("/api/workflow?name=" + encodeURIComponent(name))).json();
+  STATE.prompt = rep.prompt;
+  const t = rep.trend;
+  if (t.length >= 2) { const a = t.slice(0, Math.ceil(t.length/2)), b = t.slice(Math.ceil(t.length/2));
+    const av = x => x.reduce((s, r) => s + r.usd, 0) / x.length; const ch = (av(b) - av(a)) / av(a);
+    $("#wfmeta").innerHTML = `${rep.runs} runs · avg of recent half vs earlier half of runs: <b class="${ch <= 0 ? "status-ok" : "status-warn"}">${ch <= 0 ? "▼" : "▲"} ${pct(Math.abs(ch))}</b> API cost per run`;
+  } else $("#wfmeta").textContent = `${rep.runs} run${rep.runs === 1 ? "" : "s"}`;
+  const extra = r => `<div>${usd(r.usd)} · ${pct(r.avoidable_pct)} avoidable · ${r.n_agents} agents · peak ${fmt(r.peak_ctx)}</div>`;
+  lineChart($("#wtrend"), t.map(r => ({...r, y: r.usd, tipExtra: extra(r)})), {fmtY: usd, onClick: p => openSession(p.id), label: "API-equivalent cost per run"});
+  lineChart($("#atrend"), t.map(r => ({...r, y: r.avoidable_pct, tipExtra: extra(r)})),
+    {fmtY: v => (v*100).toFixed(0)+"%", max: Math.max(0.05, niceMax(Math.max(...t.map(r => r.avoidable_pct), 0.01))), onClick: p => openSession(p.id), label: "Avoidable share per run"});
+  $("#wagents").innerHTML = rep.agent_types.length ? `<table><thead><tr><th>Agent</th><th class="n" title="agent instances across the last 12 runs">Instances</th><th class="n">Avg cost</th><th class="n">Avg turns</th><th class="n">Avg peak ctx</th><th class="n">Avoidable</th><th>Model</th></tr></thead><tbody>` +
+    rep.agent_types.map(a => `<tr><td>${esc(a.type)}</td><td class="n">${a.runs}</td><td class="n">${usd(a.avg_usd)}</td><td class="n">${a.avg_turns.toFixed(0)}</td>
+      <td class="n">${fmt(a.avg_peak)}${a.avg_peak > 150000 ? ' <span class="status-warn" title="over 150k">▲</span>' : ""}</td><td class="n">${pct(a.avoidable_pct)}</td><td class="small">${esc(Object.keys(a.models).map(m => (m||"?").replace("claude-","")).join(", "))}</td></tr>`).join("") + "</tbody></table>" : "";
+  $("#sugg").innerHTML = rep.suggestions.length ? rep.suggestions.map(s => `<div class="sugg"><h3>${esc(s.title)}
+      <span class="badge">${s.impact >= .005 ? "≈" + pct(s.impact) : "<1%"} of cost</span><span class="badge">risk: ${esc(s.risk)}</span></h3>
+      <div class="small muted">${esc(s.why)}</div>${s.evidence.length ? "<ul>" + s.evidence.map(e => `<li>${esc(e)}</li>`).join("") + "</ul>" : ""}
+      <div class="small"><b>Change:</b> ${esc(s.action)}</div></div>`).join("") : '<div class="empty">Nothing stands out for this workflow.</div>';
+}
+
+async function openSession(id) {
+  STATE.sel = id; renderSessions(STATE.data);
+  const d = await (await fetch("/api/session?id=" + encodeURIComponent(id))).json();
+  if (d.error) return;
+  const s = d.summary; $("#detail").hidden = false;
+  $("#dtitle").textContent = s.title || s.id;
+  $("#dmeta").textContent = `${s.project} · ${s.workflow} · ${dt(s.start)} · ${usd(s.usd)} API-equivalent · ${pct(s.avoidable_pct)} avoidable · ${s.id.slice(0, 8)}`;
+  // agent bars
+  const A = d.agents.slice().sort((a, b) => b.usd - a.usd), max = Math.max(...A.map(a => a.usd), 1e-9);
+  const host = $("#dagents"); host.innerHTML = "";
+  const W = host.clientWidth || 500, rowH = 26, H = A.length * rowH + 4, L = 150, R = 70;
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Weighted tokens by agent"}, host);
+  A.forEach((a, i) => { const y = i * rowH + 4, w = (W - L - R) * a.usd / max, wa = (W - L - R) * a.avoidable_usd / max;
+    const t = el("text", {x: L - 8, y: y + 14, "text-anchor": "end", style: "fill:var(--text-primary)"}, svg); t.textContent = a.type.length > 22 ? a.type.slice(0, 21) + "…" : a.type;
+    el("rect", {x: L, y, width: Math.max(2, w), height: rowH - 8, rx: 4, fill: css("--seq")}, svg);
+    if (wa > 1) el("rect", {x: L + Math.max(2, w) - wa, y, width: wa, height: rowH - 8, fill: css("--seq-soft"), opacity: .9}, svg);
+    const v = el("text", {x: L + Math.max(2, w) + 6, y: y + 14}, svg); v.textContent = usd(a.usd);
+    const hit = el("rect", {x: 0, y, width: W, height: rowH, fill: "transparent"}, svg);
+    hit.addEventListener("mousemove", e => showTip(e, `<b>${esc(a.type)}</b>${a.description ? `<div>${esc(a.description)}</div>` : ""}
+      <div>${a.turns} turns · ${esc((a.model||"").replace("claude-",""))}</div><div>API cost <b>${usd(a.usd)}</b> · avoidable ≈ <b>${usd(a.avoidable_usd)}</b></div>
+      <div>context ${fmt(a.first_ctx)} → ${fmt(a.peak_ctx)} · cache hit ${pct(a.cache_hit)}</div>`));
+    hit.addEventListener("mouseleave", hideTip); });
+  $("#dfind").innerHTML = d.findings.length ? `<table><tbody>` + d.findings.map(f => `<tr><td><span class="rule">${esc(f.rule)}</span></td><td><div class="small"><b>${esc(f.agent)}</b></div><div class="small muted">${esc(f.detail)}</div></td><td class="n small">${f.cost ? fmt(f.cost) : ""}</td></tr>`).join("") + "</tbody></table>" : '<div class="empty">No findings.</div>';
+  const mult = $("#dctx"); mult.innerHTML = "";
+  d.agents.forEach(a => { const m = document.createElement("div"); m.className = "m";
+    m.innerHTML = `<div class="t"><span class="trunc" style="max-width:130px" title="${esc(a.description||a.type)}">${esc(a.type)}</span><span class="muted">${fmt(a.first_ctx)} → <b style="color:var(--text-primary)">${fmt(a.peak_ctx)}</b></span></div>`;
+    mult.appendChild(m); const sp = document.createElement("div"); m.appendChild(sp); sparkline(sp, a.ctx_series);
+    const f = document.createElement("div"); f.className = "small muted"; f.textContent = `${a.turns} turns${a.compactions ? " · " + a.compactions + " compactions" : ""}`; m.appendChild(f); });
+  const C = d.agents.flatMap(a => a.top_carry.map(c => ({...c, agent: a.type}))).sort((a, b) => b.cost - a.cost).slice(0, 25);
+  $("#dcarry").innerHTML = `<table><thead><tr><th>Agent</th><th>Tool</th><th>Call</th><th class="n">Tokens</th><th class="n">Turns carried</th><th class="n">Cost</th><th>Flag</th></tr></thead><tbody>` +
+    C.map(c => `<tr><td>${esc(c.agent)}</td><td>${esc(c.tool)}</td><td><div class="trunc mono" title="${esc(c.target)}">${esc(c.target)}</div></td><td class="n">${fmt(c.tokens)}</td><td class="n">${c.carry_turns}</td><td class="n">${fmt(c.cost)}</td><td>${c.kind ? `<span class="rule">${esc(c.kind)}</span>` : ""}</td></tr>`).join("") + "</tbody></table>";
+  $("#detail").scrollIntoView({behavior: "smooth", block: "start"}); history.replaceState(null, "", "?session=" + id);
+}
+
+async function load() {
+  $("#refresh").textContent = "Loading…";
+  const d = await (await fetch("/api/data?days=" + STATE.days)).json();
+  $("#refresh").textContent = "Refresh";
+  if (d.error) { $("#tiles").innerHTML = `<div class="card">Error: ${esc(d.error)}</div>`; return; }
+  STATE.data = d;
+  renderTiles(d); renderSubscription(d); renderDaily(d); renderSessions(d); renderIv(d);
+  const wfs = d.workflows.filter(w => w.name !== "(no skill)");
+  const sel = $("#wf"); const cur = STATE.wf && d.workflows.some(w => w.name === STATE.wf) ? STATE.wf : (wfs[0] || d.workflows[0] || {}).name;
+  sel.innerHTML = d.workflows.map(w => `<option ${w.name === cur ? "selected" : ""} value="${esc(w.name)}">${esc(w.name)} (${w.runs})</option>`).join("");
+  renderWorkflow(cur);
+  const q = new URLSearchParams(location.search).get("session"); if (q && !STATE.sel) openSession(q);
+}
+
+$("#range").querySelectorAll("button").forEach(b => b.onclick = () => {
+  $("#range").querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", x === b)); STATE.days = b.dataset.d; load(); });
+$("#refresh").onclick = load;
+$("#wf").onchange = e => renderWorkflow(e.target.value);
+$("#dclose").onclick = () => { $("#detail").hidden = true; STATE.sel = null; renderSessions(STATE.data); };
+$("#dtable-toggle").onclick = () => { const t = $("#dtable"); t.hidden = !t.hidden; $("#dtable-toggle").textContent = t.hidden ? "Show table" : "Hide table"; };
+$("#copyprompt").onclick = async () => { if (!STATE.prompt) return; await navigator.clipboard.writeText(STATE.prompt);
+  $("#copyprompt").textContent = "Copied"; setTimeout(() => $("#copyprompt").textContent = "Copy improve prompt", 1500); };
+$("#theme").onclick = () => { const r = document.documentElement; const dark = getComputedStyle($(".viz-root")).colorScheme.includes("dark");
+  r.dataset.theme = dark ? "light" : "dark"; if (STATE.data) { renderDaily(STATE.data); renderSubscription(STATE.data); renderWorkflow(STATE.wf); if (STATE.sel) openSession(STATE.sel); } };
+let rt; addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => STATE.data && (renderDaily(STATE.data), renderSubscription(STATE.data), renderWorkflow(STATE.wf)), 200); });
+setInterval(() => { if (STATE.data && STATE.data.sessions.some(s => s.live) && !document.hidden) load(); }, 30000);
+load();
+</script>
+</body>
+</html>
