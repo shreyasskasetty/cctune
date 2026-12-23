@@ -38,6 +38,7 @@ CCTUNE_HOME=/tmp/cctune-dev CCTUNE_PROJECTS=/path/to/sample/projects python3 -m 
 | `cctune/pricing.py` | list prices per model; per-turn USD with 5m/1h cache-write split |
 | `cctune/analyze.py` | waste detectors, session findings, workflow suggestions, the "improve" prompt |
 | `cctune/agentmap.py` | who starts whom, rounds of work, fresh agent vs waking the old one, review loops |
+| `cctune/limits.py` | plan limits: estimated size, what a workflow uses, whether a run fits |
 | `cctune/report.py` | `cctune report`, and the anonymized copy behind `--share`. New fields are hidden until added to its allow-lists |
 | `cctune/store.py` | scanning with an mtime cache in `~/.cctune/cache` |
 | `cctune/hook.py` | live PreToolUse/PostToolUse hook (shadow / advise / enforce) |

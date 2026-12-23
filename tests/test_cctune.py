@@ -5,10 +5,12 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from cctune import limits  # noqa: E402
 from cctune.analyze import analyze_session, compare, suggestions, workflow_report  # noqa: E402
 from cctune.agentmap import role_map  # noqa: E402
 from cctune.parse import parse_session, verdict  # noqa: E402
@@ -263,6 +265,38 @@ class AgentMapTest(TempCase):
         self.assertIsNone(build([]))
         solo = analyze_session(*parse_session(self.session([asst("m", usage(0, 9))], sid="solo")))[1]
         self.assertIn("Nothing stands out", build([solo]))
+
+
+class LimitsTest(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def session(self, log, hits=()):
+        return {"turn_log": [["m", t, u] for t, u in log], "summary": {"limit_hits": list(hits), "title": "", "id": "x"}}
+
+    def test_sizes_from_blocks_and_samples(self):
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+        end = self.NOW - 86400
+        d = self.session([(end - 6 * 3600, 99), (end - 4 * 3600, 20), (end - 3600, 10), (self.NOW - 60, 8)],
+                         [{"ts": iso(end - 600), "type": "five_hour", "resets_at": end}])
+        live = self.NOW + 3600
+        samples = [{"t": self.NOW - 30, "five_hour": {"pct": 20, "resets_at": live}},
+                   {"t": self.NOW - 20, "five_hour": {"pct": 3, "resets_at": live}}]  # an idle session's old number
+        z = limits.sizes([d], samples, self.NOW)
+        self.assertEqual(z, {"five_hour": {"low": 30, "high": 40, "n": 2}})  # work before the window doesn't count
+        rows = limits.check([self.session([(1, 5), (2, 5)])], [d], samples, self.NOW)
+        self.assertEqual([(r["used"], r["answer"]) for r in rows], [(20, "yes"), (None, "unknown")])
+        self.assertEqual(limits.check([d], [d], samples, live + 1)[0]["used"], 0)  # that window is over
+
+    def test_fits_only_when_all_estimates_agree(self):
+        size = {"low": 30, "high": 40}
+        for typical, most, used, want in [(10, 20, 0, "yes"), (10, 35, 0, "maybe"), (35, 35, 0, "maybe"),
+                                          (41, 50, 0, "no"), (10, 20, 80, "no"), (1, 1, 100, "no")]:
+            self.assertEqual(limits.fits({"typical": typical, "most": most}, size, used), want)
+
+    def test_busiest_stretch_and_share(self):
+        self.assertEqual(limits.busiest([["a", 1, 5], ["b", 100, 7], ["c", 150, 1]], 60), 8)
+        self.assertEqual(limits.share(30, {"low": 30, "high": 60}), "50-100%")
+        self.assertIsNone(limits.plan([self.session([(1, 1)])], []))  # API users see no plan section
 
 
 class StoreTest(TempCase):

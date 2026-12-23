@@ -329,11 +329,11 @@ function renderSubscription(d) {
   $("#subcard").hidden = !!d.config.share; if (d.config.share) return;
   const sub = d.subscription, cur = sub.current, plan = sub.plan;
   const meter = (k, label) => { const c = cur[k]; if (!c) return "";
-    const pp = sub.per_pct[k];
+    const z = sub.sizes[k];
     return `<div class="meter ${c.pct >= 80 ? "hot" : ""}"><div class="top"><span class="small">${label}</span><span class="small muted">resets in ${esc(left(c.resets_at))}</span></div>
       <div class="v">${c.pct.toFixed(0)}%${c.pct >= 80 ? ' <span class="small status-warn">▲ near limit</span>' : ""}</div>
       <div class="track"><div class="fill" style="width:${Math.min(100, c.pct)}%"></div></div>
-      <div class="small muted">${pp ? `≈ ${usd(pp.usd_per_pct)} of API value per 1% · full window ≈ ${usd(pp.usd_per_pct * 100)} (±${pct(pp.error)}, this machine only)` : "updated " + esc(new Date(c.t*1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}))}</div></div>`; };
+      <div class="small muted">${z ? `The full limit is worth about ${z.high - z.low < 0.05 * z.high ? usd(z.high) : usd(z.low) + "–" + usd(z.high)} at API prices (estimated, this machine only)` : "updated " + esc(new Date(c.t*1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}))}</div></div>`; };
   const value = plan && plan.usd_per_month
     ? `<div class="meter"><div class="top"><span class="small">API value this month vs your plan</span><span class="small muted">${esc(plan.name || "")} ${usd(plan.usd_per_month)}/mo</span></div>
        <div class="v">${(sub.api_usd_month / plan.usd_per_month).toFixed(1)}×</div><div class="small muted">${usd(sub.api_usd_month)} at API list prices so far this month · ${usd(sub.api_usd_30d)} in the last 30 days</div></div>`

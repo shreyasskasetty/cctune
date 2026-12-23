@@ -1,7 +1,7 @@
 {
   "name": "cctune",
   "version": "0.1.0",
-  "description": "See how your Claude Code agents work together, what each one costs and what to change first. Runs locally: reports, a dashboard and an optional live hook.",
+  "description": "Get more out of your Claude plan: see which agents use up your limits, whether a big run fits, and what to change first. Runs locally, with a dashboard and an optional live hook.",
   "author": {
     "name": "Shreyas Kasetty"
   },

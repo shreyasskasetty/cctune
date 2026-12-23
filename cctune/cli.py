@@ -8,7 +8,7 @@ import sys
 import time
 from datetime import datetime
 
-from . import config, report, store
+from . import config, limits, report, store
 from .analyze import compare, improve_prompt, workflow_report
 
 HOOK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py")
@@ -65,7 +65,8 @@ def cmd_session(a):
 
 def cmd_report(a):
     days = None if a.days == 0 else a.days
-    text = report.build(store.scan(since_days=days), days, a.workflow, a.share)
+    plan = limits.plan(store.scan(since_days=30), store.usage_samples())
+    text = report.build(store.scan(since_days=days), days, a.workflow, a.share, plan)
     if not text:
         sys.exit(f"no Claude Code sessions found in {config.PROJECTS_ROOT}"
                  + (f" in the last {days} days (try --days 0 for all)" if days else ""))
@@ -75,6 +76,49 @@ def cmd_report(a):
         print(f"wrote {a.out}" + (". Please read it before you share it." if a.share else ""))
     else:
         print(text)
+
+
+def cmd_check(a):
+    details = store.scan(since_days=30)
+    name = _workflow(details, a.workflow)
+    runs = [d for d in details if d["summary"]["workflow"] == name and d["summary"]["usd"] > 0][-12:]
+    if not runs:
+        sys.exit(f"no runs of {name} in the last 30 days")
+    now = time.time()
+    rows = limits.check(runs, details, store.usage_samples(), now)
+    print(f"Can you start {name} now? Based on {len(runs)} earlier run{'' if len(runs) == 1 else 's'}.\n")
+    for r in rows:
+        label = limits.NAMES[r["limit"]]
+        used = "usage unknown" if r["used"] is None else f"{r['used']:.0f}% used"
+        if r["resets_at"]:
+            used += time.strftime(", resets %a %H:%M", time.localtime(r["resets_at"]))
+        need = "size unknown"
+        if r["size"] and r["need"]:
+            need = (f"a typical run needs {limits.share(r['need']['typical'], r['size'])}, "
+                    f"the largest {limits.share(r['need']['most'], r['size'])}")
+        print(f"  {label:7} {used}; {need}")
+    answers = [r["answer"] for r in rows]
+    blocked = next((r for r in rows if r["answer"] == "no"), None)
+    print()
+    if blocked:
+        when = time.strftime("%a %H:%M", time.localtime(blocked["resets_at"])) if blocked["resets_at"] else None
+        fresh = limits.fits(blocked["need"], blocked["size"], 0)
+        print(f"Probably not: it would likely hit your {limits.NAMES[blocked['limit']]} limit. "
+              + (f"Wait until {when}, or split the work." if when and fresh != "no" else
+                 "A typical run doesn't fit even in a new window, so split the work into parts."))
+    elif "unknown" in answers:
+        known = [r for r in rows if r["used"] is not None]
+        print("Can't say yet: " + ("not enough limit measurements." if known else
+              "cctune can't see your current usage. Run `cctune install-statusline`, or compare with /usage in Claude Code."))
+    elif "maybe" in answers:
+        tight = " and ".join(limits.NAMES[r["limit"]] for r in rows if r["answer"] == "maybe")
+        print(f"It might not fit your {tight} limit. If you start, have agents save handoff notes as they go.")
+    else:
+        print("Yes, it should fit.")
+    seen = max((r["sampled"] for r in rows if r["sampled"]), default=None)
+    if seen and now - seen > 1800:
+        print(f"Your usage was last seen {(now - seen) / 3600:.1f} hours ago, so check /usage too.")
+    print("Estimates from this machine only. Anthropic doesn't publish how tokens count toward limits.")
 
 
 def cmd_verify(a):
@@ -261,6 +305,9 @@ def main(argv=None):
     s.add_argument("--share", action="store_true", help="leave out names, titles, paths and text")
     s.add_argument("--out", help="write Markdown to this file")
     s.set_defaults(fn=cmd_report)
+    s = sub.add_parser("check", help="before a big run: does it fit in what's left of your plan limits?")
+    s.add_argument("workflow", nargs="?")
+    s.set_defaults(fn=cmd_check)
     s = sub.add_parser("scan", help="list sessions with usage")
     s.add_argument("--days", type=int)
     s.add_argument("--limit", type=int, default=30)

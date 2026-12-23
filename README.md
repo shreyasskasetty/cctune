@@ -2,19 +2,24 @@
 
 [![tests](https://github.com/shreyasskasetty/cctune/actions/workflows/test.yml/badge.svg)](https://github.com/shreyasskasetty/cctune/actions/workflows/test.yml)
 
-**See how your Claude Code agents work together, what each one costs, and what to change first.**
+**Get more out of your Claude plan. See which agents use up your limits, and what to change first.**
 
 ![Agent map from cctune: an orchestrator and six kinds of subagent, with each one's cost, rounds of work and observations](https://raw.githubusercontent.com/shreyasskasetty/cctune/main/docs/agent-map.png)
 
-*Six real runs of a coding workflow, $287 at API prices. In 19 of 22 later rounds, waking the old coder agent cost more than a new one should have. Agent names are anonymized. The savings are estimates: we haven't measured a before and after yet.*
+*Six real runs of a coding workflow, $287 of work at API prices. In 19 of 22 later rounds, waking the old coder agent cost more than a new one should have. Agent names are anonymized. The savings are estimates: we haven't measured a before and after yet.*
 
 ```bash
 uvx --from git+https://github.com/shreyasskasetty/cctune cctune report
 ```
 
-One command, no setup, nothing leaves your machine. An excerpt from a real report:
+One command, no setup, nothing leaves your machine. On a Pro or Max plan it shows how much of your limits your work uses. If you pay per token, the same numbers are your cost. An excerpt from a real report:
 
 ```
+You ran out 4 times in the last 30 days: 1x weekly limit, 3x 5-hour limit.
+A typical `workflow-2` run uses 43-107% of a 5-hour limit and 15-24% of a weekly limit.
+A full week fits about 5.0-7.8 average runs. "Start a fresh agent for later rounds"
+could make that 5.6-8.7, if its estimated saving holds.
+
 $322 of usage at API prices in the last 30 days: 17 sessions, 60 subagents.
 $51.21 (16%) went to work that was paid for twice.
 The first thing to change: start a fresh agent for later rounds (about $30.23).
@@ -54,6 +59,7 @@ The plugin registers the live hook (in `shadow` mode, so it only logs) and adds 
 |---|---|
 | `/cctune:analyze [session or workflow]` | cost per agent, waste findings and the fixes. Also triggers on its own when you ask "why was that session so expensive?" |
 | `/cctune:tune <workflow>` | proposes edits to a workflow's skill and subagent files from measured waste, and applies only the ones you approve |
+| `/cctune:check [workflow]` | before a big run: does it fit in what is left of your 5-hour and weekly limits? |
 | `/cctune:dashboard` | starts the local dashboard |
 | `/cctune:mode [off\|shadow\|advise\|enforce]` | shows or changes the hook mode |
 | `/cctune:setup` | optional status line for plan usage, and your plan price |
@@ -66,6 +72,7 @@ The plugin needs `python3` (3.9+) on your PATH. If you also ran `cctune install-
 git clone https://github.com/shreyasskasetty/cctune && cd cctune
 pip install -e .            # or run in place with: python3 -m cctune ...
 cctune report               # start here: spending, top changes, how your agents work together
+cctune check my-skill       # does another run fit in what is left of your plan limits?
 cctune scan                 # sessions table in the terminal
 cctune session <id-prefix>  # per-agent breakdown and findings
 cctune serve                # dashboard at http://127.0.0.1:8765
@@ -110,7 +117,9 @@ Recommended rollout: run in `shadow` for a few days, check on the dashboard that
 
 - **API-equivalent cost**: every API response in your transcripts is priced at list rates for its model (`cctune/pricing.py`, overridable with `prices` in the config). Cache writes are priced by their real TTL: 1.25× input for 5 minutes, 2× for 1 hour.
 - **Plan limits**: Claude Code shares your 5-hour and weekly limit usage only with status line scripts. `cctune install-statusline` adds one that shows `5h 24% · 7d 41% · ctx 34%` and logs samples to `~/.cctune/usage.jsonl` for the dashboard. If you already had a status line, it is kept and its output shown first. `--uninstall` restores it.
-- **Value**: `cctune plan --name Max --usd 100` makes the dashboard compare this month's API-equivalent usage with what you pay. It also estimates how many API dollars 1% of each window is worth, once a window has risen by at least 5 points while cctune was recording.
+- **How big your limits are**: Anthropic doesn't publish how tokens count toward a limit, so cctune estimates the size in API dollars. It uses requests that were blocked (the work since that window began filled the limit) and status line readings (that work divided by the percentage used). Estimates often disagree, so you see a range. Work on claude.ai or another computer isn't visible and makes a limit look smaller than it is.
+- **`cctune check [workflow]`** compares what earlier runs used with what is left. It answers yes or no only when every estimate agrees, and otherwise says it might not fit.
+- **Value**: `cctune plan --name Max --usd 100` makes the dashboard compare this month's API-equivalent usage with what you pay.
 - **Limit hits**: requests blocked by a 5-hour or weekly limit are read from the transcripts, so this history goes back as far as your transcripts do.
 
 ## How the numbers are made, and how far to trust them

@@ -9,20 +9,13 @@ from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import config, store
+from . import config, limits, store
 from .analyze import improve_prompt, workflow_report
 from .report import anonymize
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 _lock = threading.Lock()
 _share = False  # `serve --share`: hide everything that could identify the user or their work
-
-
-def _ts(iso):
-    try:
-        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
-    except (AttributeError, ValueError):
-        return None
 
 
 def _scan():
@@ -34,68 +27,17 @@ def _scan():
 def subscription(all_details, cfg):
     now = time.time()
     samples = [] if _share else store.usage_samples()
-    series = {"five_hour": [], "seven_day": []}
-    for r in samples:
-        for k in series:
-            if r.get(k):
-                series[k].append({"t": r["t"], "pct": r[k]["pct"], "resets_at": r[k].get("resets_at")})
-    # Idle sessions report stale (lower) numbers; usage only rises within a window,
-    # so keep a running max per window (same resets_at).
-    for k, pts in series.items():
-        pts.sort(key=lambda p: p["t"])
-        peak = {}
-        clean = []
-        for p in pts:
-            w = p.get("resets_at")
-            if p["pct"] >= peak.get(w, -1):
-                peak[w] = p["pct"]
-                clean.append(p)
-        series[k] = clean
-    current = {}
-    for k, pts in series.items():
-        live = [p for p in pts if (p.get("resets_at") or 0) > now]
-        if live:
-            current[k] = max(live, key=lambda p: p["t"])
-    spend = next((r["spend_limit"] for r in reversed(samples) if r.get("spend_limit")), None)
-
-    log = sorted((t, u) for d in all_details for _, t, u in d["turn_log"] if t)
-
-    def usd_between(t0, t1):
-        return sum(u for t, u in log if t0 < t <= t1)
-
-    # API dollars per 1% of a window, from the latest window that rose enough to measure.
-    # The first samples of a window may come from idle sessions with old numbers, so readings
-    # taken within two minutes of each other count as one, at the highest value.
-    per_pct = {}
-    for k, pts in series.items():
-        by_window = {}
-        for p in pts:
-            by_window.setdefault(p.get("resets_at"), []).append(p)
-        for w, ps in sorted(by_window.items(), key=lambda x: x[0] or 0):
-            start = max((p for p in ps if p["t"] <= ps[0]["t"] + 120), key=lambda p: (p["pct"], p["t"]))
-            end = min((p for p in ps if p["pct"] == ps[-1]["pct"]), key=lambda p: p["t"])
-            dp, u = end["pct"] - start["pct"], usd_between(start["t"], end["t"])
-            if dp >= 5 and u > 0:  # percentages are whole numbers: below 5 points the error is too large
-                per_pct[k] = {"usd_per_pct": u / dp, "pct_delta": dp, "usd": u, "error": 1 / dp}
-
-    hits = {}
-    for d in all_details:
-        for h in d["summary"].get("limit_hits", []):
-            key = (h.get("type") or "unknown", h.get("resets_at"))
-            e = hits.setdefault(key, {"type": key[0], "resets_at": key[1], "first": h["ts"], "blocked": 0,
-                                      "sessions": set(), "overage": h.get("overage")})
-            e["blocked"] += 1
-            e["first"] = min(e["first"], h["ts"])
-            e["sessions"].add(d["summary"]["title"] or d["summary"]["id"][:8])
-    hit_rows = sorted(({**e, "sessions": sorted(e["sessions"])} for e in hits.values()),
-                      key=lambda e: e["first"], reverse=True)
-
+    log = limits.spend_log(all_details)
+    series = limits.series(samples)
     month = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     return {
-        "series": series, "current": current, "spend_limit": spend, "per_pct": per_pct,
-        "limit_hits": hit_rows[:50], "n_samples": len(samples),
-        "api_usd_7d": usd_between(now - 7 * 86400, now), "api_usd_30d": usd_between(now - 30 * 86400, now),
-        "api_usd_month": usd_between(month, now),
+        "series": series, "current": limits.current(series, now),
+        "spend_limit": next((r["spend_limit"] for r in reversed(samples) if r.get("spend_limit")), None),
+        "sizes": limits.sizes(all_details, samples, now),
+        "limit_hits": limits.hits(all_details)[:50], "n_samples": len(samples),
+        "api_usd_7d": limits.usd_between(log, now - 7 * 86400, now),
+        "api_usd_30d": limits.usd_between(log, now - 30 * 86400, now),
+        "api_usd_month": limits.usd_between(log, month, now),
         "plan": None if _share else cfg.get("subscription"),
     }
 
@@ -104,7 +46,7 @@ def build_data(since_days=None):
     all_details = _scan()
     if since_days:
         cut = time.time() - since_days * 86400
-        details = [d for d in all_details if (_ts(d["summary"]["end"] or "") or 0) >= cut]
+        details = [d for d in all_details if (limits.ts(d["summary"]["end"] or "") or 0) >= cut]
     else:
         details = all_details
     daily = defaultdict(Counter)

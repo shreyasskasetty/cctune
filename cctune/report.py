@@ -6,8 +6,9 @@ names, titles, paths or text from the user's work, only counts, costs and generi
 
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
+from . import limits
 from .agentmap import HANDOFF_TOKENS
 from .analyze import suggestions, workflow_report
 
@@ -131,8 +132,45 @@ def render_map(m):
     return lines
 
 
-def build(details, days=None, workflow=None, share=False):
-    """The report as Markdown, or None if there is nothing to report."""
+def plan_section(plan, details, top):
+    """What the work means for a subscriber: share of the limits, runs per week, what the best fix would add."""
+    size, name = plan["sizes"], "sessions without a skill" if top == "(no skill)" else f"`{top}`"
+    out = ["## Your plan limits", ""]
+    if plan["hits"]:
+        by = Counter(limits.NAMES.get(h["type"], str(h["type"])) for h in plan["hits"])
+        out.append(f"- You ran out {_n(len(plan['hits']), 'time')} in the last 30 days: " + ", ".join(f"{n}x {k} limit" for k, n in by.items()) + ".")
+    runs = [d for d in details if d["summary"]["workflow"] == top and d["rounds"]][-12:] if top else []
+    week = size.get("seven_day")
+    if runs and top != "(no skill)":
+        need = limits.needs(runs)
+        parts = [f"{limits.share(need[k]['typical'], size[k])} of a {limits.NAMES[k]} limit" for k in limits.LENGTH if k in size]
+        if parts:
+            out.append(f"- A typical {name} run uses {' and '.join(parts)}.")
+        if week:
+            mean = sum(d["summary"]["usd"] for d in runs) / len(runs)
+
+            def per_week(cost):
+                lo, hi = week["low"] / cost, week["high"] / cost
+                return f"{lo:.1f}" if hi - lo < 0.1 else f"{lo:.1f}-{hi:.1f}"
+
+            line = f"- A full week fits about {per_week(mean)} average runs of {name}."
+            best = next((f for f in workflow_report(details, top)["suggestions"] if f["basis"] != "upper bound"), None)
+            if best and best["impact"] >= 0.02:
+                line += (f" \"{best['title']}\" could make that {per_week(mean * (1 - best['impact']))}, if its estimated "
+                         "saving holds.")
+            out.append(line)
+    paused = sum(r["usd"] for d in details for a in d["agents"] for r in a["rebuilds"] if r["cause"] == "limit_pause")
+    if paused >= 0.5:
+        extra = f", {limits.share(paused, week)} of a weekly limit" if week else ""
+        out.append(f"- Continuing after a limit pause meant writing expired caches again: {_usd(paused)} at API prices{extra}. "
+                   "Before a big run, use `cctune check` to see whether it fits.")
+    if not size:
+        out.append("- cctune can't tell yet how big your limits are. `cctune install-statusline` lets it learn that as you work.")
+    return out + [""] if len(out) > 2 else []
+
+
+def build(details, days=None, workflow=None, share=False, plan=None):
+    """The report as Markdown, or None if there is nothing to report. `plan` comes from limits.plan()."""
     details = [d for d in details if d["summary"]["usd"] > 0]
     if workflow:
         details = [d for d in details if d["summary"]["workflow"] == workflow]
@@ -145,21 +183,30 @@ def build(details, days=None, workflow=None, share=False):
     usd, waste = sum(s["usd"] for s in S), sum(s["waste_usd"] for s in S)
     n_sub = sum(a["type"] not in ("main", "(compaction)") for d in details for a in d["agents"])
     fixes = suggestions(details)
+    week = plan and plan["sizes"].get("seven_day")
+
+    def in_plan(v):
+        return f", {limits.share(v, week)} of one weekly limit" if week else ""
+
     top = pick_workflow(details)
     period = f"in the last {days} days" if days else "so far"
 
     out = ["# cctune report", "",
            f"**{_usd(usd)}** of usage at API prices {period}: {_n(len(S), 'session')}, {_n(n_sub, 'subagent')}. "
-           f"**{_usd(waste)}** ({waste / usd:.0%}) went to work that was paid for twice."]
+           f"**{_usd(waste)}** ({waste / usd:.0%}{in_plan(waste)}) went to work that was paid for twice."]
+    if plan:
+        out[-1] += " On a Pro or Max plan this isn't your bill; it shows how fast you use up your limits."
     if fixes:
-        out += [f"The first thing to change: **{fixes[0]['title'].lower()}** (about {_usd(fixes[0]['usd'])})."]
+        out += [f"The first thing to change: **{fixes[0]['title'].lower()}** (about {_usd(fixes[0]['usd'])}{in_plan(fixes[0]['usd'])})."]
     out.append("")
+    if plan:
+        out += plan_section(plan, details, top)
 
     out += ["## What to change first", ""]
     if not fixes:
         out += ["Nothing stands out. Your sessions reuse their cache well and contexts stay small.", ""]
     for i, f in enumerate(fixes[:3], 1):
-        out += [f"### {i}. {f['title']}", "", f"{_usd(f['usd'])}, {f['impact']:.0%} of spending ({f['basis']}). "
+        out += [f"### {i}. {f['title']}", "", f"{_usd(f['usd'])}, {f['impact']:.0%} of spending{in_plan(f['usd'])} ({f['basis']}). "
                 f"Risk to quality: {f['risk']}.", "", f["why"], ""]
         out += [f"- {e}" for e in f["evidence"][:4]] + ([""] if f["evidence"] else [])
         out += [f"**Do this:** {f['action']}", ""]
@@ -199,6 +246,11 @@ def build(details, days=None, workflow=None, share=False):
             "don't count extra thinking it may do.",
             "- cctune can't see whether the result was right. After a change, run `cctune mark` and later `cctune compare`, "
             "and keep checking the work.", ""]
+    if plan and plan["sizes"]:
+        z = ", ".join(f"{limits.NAMES[k]} {_usd(v['low'])}" + (f"-{_usd(v['high'])}" if v["high"] > 1.02 * v["low"] else "")
+                      + f" ({_n(v['n'], 'measurement')})" for k, v in plan["sizes"].items())
+        out[-1:] = [f"- Limit sizes are estimates, at API prices: {z}. Anthropic doesn't publish how tokens count toward "
+                    "limits, and cctune can't see your use on claude.ai or other computers.", ""]
     if share:
         out += ["*Anonymized: role and workflow names are replaced; no paths, titles, prompts or code are included.*", ""]
     return "\n".join(out)

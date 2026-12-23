@@ -10,6 +10,6 @@ cctune runs on your machine. It has no server, account, analytics or telemetry, 
 
 **Skills** such as `/cctune:analyze` run inside Claude Code, so the results they read become part of your conversation with Claude, like any other command output.
 
-**Sharing** happens only if you do it. `cctune report --share` and `cctune serve --share` leave out names, titles, paths, prompts and code. They keep costs, counts, dates and standard model names. Read the result before you post it.
+**Sharing** happens only if you do it. `cctune report --share` and `cctune serve --share` leave out names, titles, paths, prompts and code. They keep costs, counts, dates and standard model names; the report also keeps estimated plan limit sizes and how often you hit them. Read the result before you post it.
 
 Installing or updating cctune downloads it from GitHub.
