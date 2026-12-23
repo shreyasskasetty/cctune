@@ -318,12 +318,14 @@ def suggestions(runs):
             [f"{r['type']}: {r['fresh_cheaper']} of {r['resumed']} later rounds cheaper fresh, about "
              f"${r['fresh_saving']:.2f}; could read {r['break_even'] // 1000}k tokens to catch up and still break even"
              for r in later],
-            "Have each agent end its work with a short handoff file, and brief a new agent from it for the next round. "
+            "Have each agent end its work with a short handoff file of its own, and brief a new agent from it for the next round. "
             "Wake the old agent only for a quick question right after it finished. Check that review findings don't get worse.",
-            "When a subagent finishes, it writes handoff.md: decisions and why, files changed, open points, commands to "
-            "verify. For any further round, launch a NEW agent of the same type and give it the handoff path plus the new "
-            "request. Message the finished agent instead only if it ended less than 5 minutes ago and the follow-up is "
-            "small.")
+            "When you launch a subagent, give it its own handoff path that no other agent uses, such as "
+            "`<run folder>/handoff-<role>-<number>.md`. Before it finishes, it writes there: decisions and why, files "
+            "changed, open points, commands to verify. If it can't write files, it ends its report with these notes and "
+            "you save them to that path. For any further round, launch a NEW agent of the same type and give it the "
+            "earlier handoff path plus the new request. Message the finished agent instead only if it ended less than 5 "
+            "minutes ago and the follow-up is small.")
     usd, ev = rows_for("user_away", "slow_tool")
     if usd / total > 0.01:
         add("long_pauses", "Hand off before long pauses", usd, "measured", "low",

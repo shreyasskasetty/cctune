@@ -249,6 +249,7 @@ class AgentMapTest(TempCase):
         plain, shared = build([d]), build([d], share=True)
         self.assertIn("SECRET-critic", plain)
         self.assertIn("Start a fresh agent", plain)
+        self.assertIn("handoff-<role>-<number>.md", plain)  # one file per agent, so they can't overwrite each other
         for word in ("SECRET", "/repo", os.path.basename(self.dir)):
             self.assertNotIn(word, shared)
         self.assertIn("reviewer-1", shared)
