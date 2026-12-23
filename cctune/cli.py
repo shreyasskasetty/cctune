@@ -26,23 +26,26 @@ def _fmt(n):
 
 def cmd_scan(a):
     details = store.scan(since_days=a.days)
-    print(f"{'start':16} {'project':16} {'workflow':18} {'agents':>6} {'turns':>6} {'api $':>8} "
+    print(f"{'id':9} {'start':16} {'project':16} {'workflow':18} {'agents':>6} {'turns':>6} {'api $':>8} "
           f"{'avoid%':>6} {'peak':>6}  title")
     for d in details[: a.limit]:
         s = d["summary"]
-        print(f"{(s['start'] or '')[:16]:16} {s['project'][:16]:16} {s['workflow'][:18]:18} {s['n_agents']:>6} "
+        sid = s['id'][:8] + ("*" if s.get("live") else " ")
+        print(f"{sid:9} {(s['start'] or '')[:16]:16} {s['project'][:16]:16} {s['workflow'][:18]:18} {s['n_agents']:>6} "
               f"{s['turns']:>6} {s.get('usd', 0):>8.2f} {s['avoidable_pct']:>6.0%} {_fmt(s['peak_ctx']):>6}  "
               f"{(s['title'] or '')[:50]}")
+    print("(* = active in the last 5 minutes; pass an id to `cctune session`)")
 
 
 def cmd_session(a):
     for d in store.scan():
         if d["summary"]["id"].startswith(a.id):
             s = d["summary"]
-            print(f"{s['title']}  [{s['workflow']}]  weighted {_fmt(s['weighted'])}  "
-                  f"avoidable ~{s['avoidable_pct']:.0%}")
+            print(f"{s['title']}  [{s['workflow']}]  {s['id']}  {s['cwd']}")
+            print(f"api-equivalent ${s.get('usd', 0):.2f}  weighted {_fmt(s['weighted'])}  "
+                  f"avoidable ~{s['avoidable_pct']:.0%} (~${s.get('avoidable_usd', 0):.2f})")
             for ag in d["agents"]:
-                print(f"  {ag['type'][:20]:20} turns {ag['turns']:>4}  weighted {_fmt(ag['weighted']):>7}  "
+                print(f"  {ag['type'][:20]:20} turns {ag['turns']:>4}  ${ag.get('usd', 0):>7.2f}  weighted {_fmt(ag['weighted']):>7}  "
                       f"peak {_fmt(ag['peak_ctx']):>6}  avoidable {_fmt(ag['avoidable']):>6}")
             print("findings:")
             for f in d["findings"]:

@@ -14,7 +14,27 @@ cctune reads the transcripts Claude Code already writes (`~/.claude/projects/**/
 
 No dependencies. Python 3.9+ stdlib only. Everything stays on your machine.
 
-## Quick start
+## Install as a Claude Code plugin
+
+```
+/plugin install cctune --marketplace shreyasskasetty/cctune
+```
+
+On older Claude Code: `/plugin marketplace add shreyasskasetty/cctune`, then `/plugin install cctune@cctune`.
+
+The plugin registers the live hook (in `shadow` mode, so it only logs) and adds these skills:
+
+| skill | what it does |
+|---|---|
+| `/cctune:analyze [session or workflow]` | cost per agent, waste findings and the fixes. Also triggers on its own when you ask "why was that session so expensive?" |
+| `/cctune:tune <workflow>` | proposes edits to a workflow's skill and subagent files from measured waste, and applies only the ones you approve |
+| `/cctune:dashboard` | starts the local dashboard |
+| `/cctune:mode [off\|shadow\|advise\|enforce]` | shows or changes the hook mode |
+| `/cctune:setup` | optional status line for plan usage, and your plan price |
+
+The plugin needs `python3` (3.9+) on your PATH. If you also ran `cctune install-hooks`, the hook is registered twice; that is harmless, since each tool call is handled once, but `cctune install-hooks --uninstall` removes the extra copy.
+
+## Quick start (CLI)
 
 ```bash
 git clone https://github.com/shreyasskasetty/cctune && cd cctune

@@ -82,6 +82,19 @@ class HookTest(unittest.TestCase):
             self.run_hook(home, {**ev, "tool_name": "Edit", "tool_input": {"file_path": f}}, "enforce")
             self.assertIsNone(self.run_hook(home, ev, "enforce"))
 
+    def test_duplicate_registration_handles_each_call_once(self):
+        # plugin hook + settings.json hook both fire for the same tool call
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as repo:
+            f = os.path.join(repo, "a.py")
+            with open(f, "w") as fh:
+                fh.write("x\n")
+            ev = {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": repo, "tool_use_id": "t1",
+                  "tool_name": "Read", "tool_input": {"file_path": f}}
+            self.assertIsNone(self.run_hook(home, ev, "enforce"))
+            self.assertIsNone(self.run_hook(home, ev, "enforce"))          # same call, second copy: no deny
+            out = self.run_hook(home, {**ev, "tool_use_id": "t2"}, "enforce")  # a real reread
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_shadow_never_outputs_and_advise_hints(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as repo:
             f = os.path.join(repo, "big.md")

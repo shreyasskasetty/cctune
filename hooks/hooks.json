@@ -1,0 +1,22 @@
+{
+  "description": "cctune live hook: watches reads and big outputs. Behaviour follows `cctune mode` (default shadow: log only).",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/cctune/hook.py\"", "timeout": 5 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read|Bash",
+        "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/cctune/hook.py\"", "timeout": 5 }]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/cctune/hook.py\"", "timeout": 5 }]
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "cctune",
+  "owner": { "name": "Shreyas Kasetty" },
+  "metadata": {
+    "description": "Token observability and tuning for Claude Code",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "cctune",
+      "source": "./",
+      "description": "Per-session and per-subagent cost, waste detection, a live token-saving hook and a local dashboard.",
+      "version": "0.1.0",
+      "author": { "name": "Shreyas Kasetty" },
+      "keywords": ["tokens", "cost", "observability", "hooks"],
+      "category": "productivity"
+    }
+  ]
+}

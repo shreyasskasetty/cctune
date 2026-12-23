@@ -1,0 +1,22 @@
+{
+  "name": "cctune",
+  "version": "0.1.0",
+  "description": "Observe and tune Claude Code token use: per-session and per-subagent cost, waste detection (rereads, oversized reads, context bloat), a live hook that nudges agents away from waste, and a local dashboard.",
+  "author": {
+    "name": "Shreyas Kasetty"
+  },
+  "homepage": "https://github.com/shreyasskasetty/cctune",
+  "repository": "https://github.com/shreyasskasetty/cctune",
+  "license": "Apache-2.0",
+  "keywords": [
+    "tokens",
+    "cost",
+    "observability",
+    "subagents",
+    "hooks",
+    "dashboard"
+  ],
+  "network": {
+    "hosts": []
+  }
+}

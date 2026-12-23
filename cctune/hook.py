@@ -211,6 +211,16 @@ def handle(data):
         if ev in ("PreCompact",) or (ev == "SessionStart" and data.get("source") in ("compact", "clear")):
             st.d["reads"], st.d["denied"], st.d["pending"] = {}, [], {}
             return None
+        # The same hook can be registered twice (plugin + settings.json). Handle each tool call once,
+        # otherwise the second copy would see the first copy's record and flag a false reread.
+        tuid = data.get("tool_use_id")
+        if tuid:
+            seen = st.d.setdefault("seen", [])
+            key = f"{ev}:{tuid}"
+            if key in seen:
+                return None
+            seen.append(key)
+            del seen[:-400]
         if ev == "PreToolUse":
             st.d["n"] += 1
             if tool in EDIT_TOOLS:

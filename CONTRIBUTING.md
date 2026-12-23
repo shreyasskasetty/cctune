@@ -40,6 +40,7 @@ CCTUNE_HOME=/tmp/cctune-dev CCTUNE_PROJECTS=/path/to/sample/projects python3 -m 
 | `cctune/hook.py` | live PreToolUse/PostToolUse hook (shadow / advise / enforce) |
 | `cctune/statusline.py` | status line: plan-limit display + samples for the dashboard |
 | `cctune/server.py`, `static/index.html` | local dashboard |
+| `.claude-plugin/`, `hooks/hooks.json`, `skills/`, `scripts/cctune` | Claude Code plugin: manifest, marketplace entry, hook registration, skills, and the wrapper the skills call. Check with `claude plugin validate .` |
 
 ## Good first contributions
 
