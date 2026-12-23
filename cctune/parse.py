@@ -20,6 +20,7 @@ from .reads import CHARS_PER_TOKEN, classify
 KINDS = ("input", "cache_write", "cache_read", "output")
 OVERSIZE_TOKENS = 6000     # past this, a whole-file dump or command output is "oversize"
 REBUILD_MIN_TOKENS = 10_000
+PROSE_CPT = 4              # characters per token of prose (briefs, reports); code and logs are denser
 DUP_MIN = 0.5              # share of a read's lines already in context before it counts as a re-read
 
 COMMAND_RE = re.compile(r"<command-name>/?([^<\s]+)</command-name>")
@@ -116,11 +117,12 @@ def _tokens(tr):
 def _totals(turns):
     tot, usd = Counter(dict.fromkeys(KINDS, 0)), Counter(dict.fromkeys(KINDS, 0.0))
     daily, daily_usd = defaultdict(Counter), defaultdict(Counter)
-    log, unknown = [], set()
+    log, unknown, by_model = [], set(), Counter()
     for tr in turns:
         tok = _tokens(tr)
         tot.update(tok)
         usd.update(tr["usd"])
+        by_model[tr["model"] or "?"] += sum(tr["usd"].values())
         d = _local_day(tr["ts"])
         if d and not tr["inherited"]:
             daily[d].update(tok)
@@ -131,7 +133,32 @@ def _totals(turns):
             log.append([tr["id"], epoch(tr["ts"]), sum(tr["usd"].values())])
     return {"tokens": dict(tot), "usd": dict(usd), "usd_total": sum(usd.values()),
             "daily": {d: dict(v) for d, v in daily.items()}, "daily_usd": {d: dict(v) for d, v in daily_usd.items()},
-            "turn_log": log, "unknown_models": sorted(unknown)}
+            "usd_by_model": {k: v for k, v in by_model.items() if v}, "turn_log": log, "unknown_models": sorted(unknown)}
+
+
+_NO = r"not (?:yet )?(?:ready|approved)|changes? (?:are )?(?:required|needed|requested)|reject|fail|blocked"
+_YES = r"approved?\b|ready|pass(?:ed|es)?\b|lgtm|no blockers"
+
+
+def _report(ts, text):
+    return {"ts": ts, "tokens": int(len(text) / PROSE_CPT), "verdict": verdict(text)}
+
+
+def verdict(text):
+    """"changes" or "approved" if a report states a verdict near its top or end, else None. Never guesses from tone."""
+    return _verdict(text[:1200]) or (_verdict(text[-300:]) if len(text) > 1200 else None)
+
+
+def _verdict(text):
+    head = re.sub(r"[*_`#]", "", text)
+    m = re.search(r"\bverdict\b", head, re.I)
+    if m:
+        near = head[m.end(): m.end() + 80]
+        hits = [(x.start(), v) for rx, v in ((_NO, "changes"), (_YES, "approved")) for x in [re.search(rx, near, re.I)] if x]
+        if hits:
+            return min(hits, key=lambda h: (h[0], h[1] != "changes"))[1]
+    m = re.search(r"\b(?:(CHANGES (?:REQUIRED|NEEDED|REQUESTED)|NOT READY|NOT APPROVED|REJECTED)|(APPROVED?|READY|LGTM))\b", head[:300])
+    return ("changes" if m.group(1) else "approved") if m else None
 
 
 def parse_agent(path, agent_id="main", meta=None, cwd_hint=None, skip_ids=()):
@@ -146,6 +173,7 @@ def parse_agent(path, agent_id="main", meta=None, cwd_hint=None, skip_ids=()):
     cwd, title, version, first_prompt = cwd_hint, None, None, None
     first_ts = last_ts = None
     prompts = interrupts = 0
+    sends, reports, last_text = [], [], ""  # work handed to other agents; what this agent reported back
 
     for r in _records(path):
         ts, t = r.get("timestamp"), r.get("type")
@@ -183,11 +211,19 @@ def parse_agent(path, agent_id="main", meta=None, cwd_hint=None, skip_ids=()):
             elif mid not in by_id:
                 continue
             for c in m.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "text":
+                    last_text = c.get("text") or last_text
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     name, inp = c.get("name"), c.get("input") if isinstance(c.get("input"), dict) else {}
                     tool_calls[name] += 1
                     info = classify(name, inp, r.get("cwd") or cwd)
                     calls[c.get("id")] = (name, inp, info, ts)
+                    if name in ("Agent", "Task", "SendMessage"):
+                        body = str(inp.get("prompt") or inp.get("message") or "")
+                        sends.append({"kind": "message" if name == "SendMessage" else "launch", "id": c.get("id"),
+                                      "ts": ts, "to": str(inp.get("to") or ""), "tokens": int(len(body) / PROSE_CPT)})
+                    elif name == "SubagentHandback":
+                        reports.append(_report(ts, max((str(v) for v in inp.values()), key=len, default="")))
                     ops += [("write", p) for p in (info or {}).get("writes", [])]
                     if name == "Bash" and not (info and info["pure"]):
                         ops.append(("run", inp.get("command") or ""))
@@ -200,6 +236,12 @@ def parse_agent(path, agent_id="main", meta=None, cwd_hint=None, skip_ids=()):
                 if c.get("type") == "tool_result":
                     name, inp, info, t0 = calls.get(c.get("tool_use_id"), ("?", {}, None, None))
                     text, image = _result_text(c.get("content"))
+                    res = r.get("toolUseResult")
+                    if name in ("Agent", "Task", "SendMessage") and isinstance(res, dict):
+                        for x in sends:
+                            if x["id"] == c.get("tool_use_id"):
+                                x["to"] = res.get("agentId") or res.get("resumedAgentId") or x["to"]
+                                x["woke"] = bool(res.get("resumedAgentId"))  # the agent had finished before
                     err = bool(c.get("is_error"))
                     errors[name] += err
                     if t0 and ts and (epoch(ts) or 0) - (epoch(t0) or 0) > 240:
@@ -276,7 +318,9 @@ def parse_agent(path, agent_id="main", meta=None, cwd_hint=None, skip_ids=()):
         "compactions": n_compactions,
         "tool_calls": dict(tool_calls),
         "errors": {k: v for k, v in errors.items() if v},
-        "events": events,
+        "events": events, "turn_rows": turns, "cuts": cuts,
+        "launch_id": meta.get("toolUseId"), "sends": sends,
+        "reports": reports or ([_report(last_ts, last_text)] if last_text and agent_id != "main" else []),
         "rebuilds": _find_rebuilds(turns, set(boundaries), between, agent_id == "main"),
         "limit_hits": limit_hits, "cost_states": cost_states,
         "prompts": prompts, "interrupts": interrupts,
@@ -399,6 +443,7 @@ def parse_model_calls(path):
     return {"agent_id": "model-calls", "type": "(compaction)", "description": None, "model": model,
             "turns": len(turns), "first_ctx": 0, "peak_ctx": 0, "ctx_series": [], "base_usd": 0.0,
             "above_150k_usd": 0.0, "compactions": 0, "tool_calls": {}, "errors": {}, "events": [], "rebuilds": [],
+            "turn_rows": turns, "cuts": [], "launch_id": None, "sends": [], "reports": [],
             "limit_hits": [], "cost_states": [], "prompts": 0, "interrupts": 0, "start": start, "end": end,
             "cwd": None, "skill": None, "first_prompt": None, "title": None, "version": None, **_totals(turns)}
 

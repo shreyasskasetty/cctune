@@ -2,7 +2,29 @@
 
 [![tests](https://github.com/shreyasskasetty/cctune/actions/workflows/test.yml/badge.svg)](https://github.com/shreyasskasetty/cctune/actions/workflows/test.yml)
 
-Observe and tune Claude Code token usage, especially in multi-agent workflows, without making the work worse.
+Find out what your multi-agent Claude Code setup spends, what to change first, and whether the change worked.
+
+```bash
+uvx --from git+https://github.com/shreyasskasetty/cctune cctune report
+```
+
+One command, no setup, nothing leaves your machine. An excerpt from a real report:
+
+```
+$322 of usage at API prices in the last 30 days: 17 sessions, 60 subagents.
+$51.21 (16%) went to work that was paid for twice.
+The first thing to change: start a fresh agent for later rounds (about $30.23).
+
+main .........................  33%  $94.17
+├─ coder-1 ...................  25%  $70.53   10 started, 22 woken again
+├─ reviewer-1 ................  20%  $56.43   20 started, 11 woken again
+├─ tester-1 ..................  10%  $27.96   12 started, 4 woken again
+...
+- reviewer-1: asked for changes in 16 of 29 reviews (55%); the reviews cost $52.67.
+  The work that followed those verdicts cost $52.97.
+```
+
+`cctune report --share` leaves out names, titles, paths and text, so you can post it. **Does its top suggestion fit your setup? [Tell us](https://github.com/shreyasskasetty/cctune/issues/new?template=report-feedback.md), right or wrong.** So far the advice is based on few setups.
 
 cctune reads the transcripts Claude Code already writes (`~/.claude/projects/**/*.jsonl`, including subagent transcripts) and:
 
@@ -39,6 +61,7 @@ The plugin needs `python3` (3.9+) on your PATH. If you also ran `cctune install-
 ```bash
 git clone https://github.com/shreyasskasetty/cctune && cd cctune
 pip install -e .            # or run in place with: python3 -m cctune ...
+cctune report               # start here: spending, top changes, how your agents work together
 cctune scan                 # sessions table in the terminal
 cctune session <id-prefix>  # per-agent breakdown and findings
 cctune serve                # dashboard at http://127.0.0.1:8765
@@ -99,6 +122,10 @@ Recommended rollout: run in `shadow` for a few days, check on the dashboard that
 "Measured" doesn't mean all of it can be avoided: a fresh agent or a compacted session has its own, smaller, start-up cost.
 
 **Possible savings** are upper bounds: the part of large dumps beyond 6k tokens, and lines another agent had already read. The agent may well have needed them.
+
+**Rounds and fresh agents.** A round runs from an agent's launch, or from a message that wakes it after it finished, until it reports back. For each later round, cctune compares what carrying the old context cost with starting a new agent of that type: its start-up cost, plus 20k tokens to catch up. The break-even figure says how much the new agent could read before the saving is gone. This ignores any extra thinking a fresh agent needs, so treat it as an estimate and test it.
+
+**Verdicts** count only when a report states one ("Verdict: APPROVED", "CHANGES REQUIRED"). cctune never judges tone.
 
 **Before/after comparisons** use medians and need at least 5 runs on each side. Prompts, interruptions and failed tool calls are only rough signals of quality, so check the work itself too.
 

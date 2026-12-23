@@ -8,7 +8,7 @@ import sys
 import time
 from datetime import datetime
 
-from . import config, store
+from . import config, report, store
 from .analyze import compare, improve_prompt, workflow_report
 
 HOOK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py")
@@ -61,6 +61,20 @@ def cmd_session(a):
     minor = sum(f["minor"] for f in d["findings"])
     if minor:
         print(f"({minor} findings under 1% of the session's cost not shown)")
+
+
+def cmd_report(a):
+    days = None if a.days == 0 else a.days
+    text = report.build(store.scan(since_days=days), days, a.workflow, a.share)
+    if not text:
+        sys.exit(f"no Claude Code sessions found in {config.PROJECTS_ROOT}"
+                 + (f" in the last {days} days (try --days 0 for all)" if days else ""))
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"wrote {a.out}" + (". Please read it before you share it." if a.share else ""))
+    else:
+        print(text)
 
 
 def cmd_verify(a):
@@ -241,6 +255,12 @@ def cmd_mode(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="cctune", description="Observe and tune Claude Code token usage.")
     sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("report", help="start here: what you spent, what to change first, how your agents work together")
+    s.add_argument("--days", type=int, default=30, help="how far back to look (default 30, 0 = everything)")
+    s.add_argument("--workflow", help="only sessions started with this skill")
+    s.add_argument("--share", action="store_true", help="leave out names, titles, paths and text")
+    s.add_argument("--out", help="write Markdown to this file")
+    s.set_defaults(fn=cmd_report)
     s = sub.add_parser("scan", help="list sessions with usage")
     s.add_argument("--days", type=int)
     s.add_argument("--limit", type=int, default=30)

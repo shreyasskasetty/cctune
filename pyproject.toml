@@ -5,11 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cctune"
 version = "0.1.0"
-description = "Observe and tune Claude Code token usage without hurting task accuracy"
+description = "Find out what your multi-agent Claude Code setup spends and what to change first"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "Apache-2.0"}
+urls = {Homepage = "https://github.com/shreyasskasetty/cctune"}
 dependencies = []
+
+[tool.setuptools]
+packages = ["cctune"]
 
 [project.scripts]
 cctune = "cctune.cli:main"

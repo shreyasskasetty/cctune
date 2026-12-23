@@ -12,6 +12,7 @@ import os
 from collections import Counter, defaultdict
 from statistics import median
 
+from .agentmap import HANDOFF_TOKENS, build_rounds, role_map
 from .parse import DUP_MIN, KINDS, OVERSIZE_TOKENS, epoch, overlap
 
 PEAK_CTX_WARN = 150_000
@@ -187,7 +188,7 @@ def analyze_session(sid, agents, project_dir=None):
         "potential_usd": potential, "potential_pct": potential / usd if usd else 0,
         "peak_ctx": max((a["peak_ctx"] for a in agents), default=0),
         "cache_hit": tot["cache_read"] / prompt if prompt else 0,
-        "models": dict(Counter(a["model"] for a in agents if a["model"])),
+        "usd_by_model": dict(sum((Counter(a["usd_by_model"]) for a in agents), Counter())),
         "unknown_models": sorted({m for a in agents for m in a["unknown_models"]}),
         "prompts": main["prompts"], "interrupts": main["interrupts"],
         "tool_calls": calls, "tool_errors": sum(sum(a["errors"].values()) for a in agents),
@@ -200,6 +201,7 @@ def analyze_session(sid, agents, project_dir=None):
         "summary": summary, "agents": rows, "findings": findings,
         "shared_files": [{"path": _short(p, root), "agents": n} for p, n in shared[:30]],
         "file_sizes": {_short(p, root): {"tokens": n, "agents": len(readers[p])} for p, n in sizes.items()},
+        "rounds": build_rounds(agents),
         "turn_log": log,
     }
     return summary, detail
@@ -247,6 +249,7 @@ def workflow_report(details, workflow, last_n=12, marks=()):
     return {"workflow": workflow, "runs": len(runs),
             "trend": [{k: d["summary"][k] for k in keys} for d in runs],
             "agent_types": agent_types, "suggestions": suggestions(recent) if recent else [],
+            "map": role_map(recent),
             "compare": dict(compare(details, workflow, mark["t"]), mark=mark) if mark else None}
 
 
@@ -282,9 +285,9 @@ def suggestions(runs):
     def spent(rule):
         return sum(f["usd"] for d in runs for f in d["findings"] if f["rule"] == rule)
 
-    def add(id_, title, usd, basis, risk, why, evidence, action):
+    def add(id_, title, usd, basis, risk, why, evidence, action, snippet=None):
         out.append({"id": id_, "title": title, "impact": usd / total, "usd": usd, "basis": basis, "risk": risk,
-                    "why": why, "evidence": evidence, "action": action})
+                    "why": why, "evidence": evidence, "action": action, "snippet": snippet})
 
     # 1. cache rebuilds, by what caused them
     causes = defaultdict(list)
@@ -302,15 +305,25 @@ def suggestions(runs):
               f"${sum(r['usd'] for r in rs):.2f}" for t, rs in sorted(by.items(), key=lambda x: -sum(r["usd"] for r in x[1]))]
         return sum(r["usd"] for _, r in rows), ev
 
-    usd, ev = rows_for("agent_resumed", "agent_idle")
-    if usd / total > 0.01:
-        add("idle_agents", "Don't wake large subagents after a break", usd, "measured", "medium",
-            "Subagent caches live 5 minutes. Messaging one that has been idle longer re-writes its entire context at "
-            "the cache-write price, 25x the cached price on Opus 5.5 and 5.6.", ev,
-            "When an agent finishes a phase, have it write a short handoff file (decisions, files touched, open points). "
-            "For the next round, start a fresh agent from that file unless the old one finished under 5 minutes ago or "
-            "has a small context. A fresh agent pays for its own start-up, so the saving is less than the full amount. "
-            "Check that review findings don't get worse.")
+    usd, _ = rows_for("agent_resumed", "agent_idle")
+    m = role_map(runs)
+    later = [r for r in (m["roles"] if m else []) if r["fresh_cheaper"] and r["fresh_saving"] > 0]
+    saving = sum(r["fresh_saving"] for r in later)
+    if saving / total > 0.01:
+        later.sort(key=lambda r: -r["fresh_saving"])
+        add("fresh_agents", "Start a fresh agent for later rounds", saving,
+            f"estimated saving, if catching up takes {HANDOFF_TOKENS // 1000}k tokens", "medium",
+            "Waking a finished subagent carries its whole old context through every turn of the new round. "
+            + (f"After 5 idle minutes its cache has also expired and is written again (${usd:.2f} here)." if usd > 0.01 else ""),
+            [f"{r['type']}: {r['fresh_cheaper']} of {r['resumed']} later rounds cheaper fresh, about "
+             f"${r['fresh_saving']:.2f}; could read {r['break_even'] // 1000}k tokens to catch up and still break even"
+             for r in later],
+            "Have each agent end its work with a short handoff file, and brief a new agent from it for the next round. "
+            "Wake the old agent only for a quick question right after it finished. Check that review findings don't get worse.",
+            "When a subagent finishes, it writes handoff.md: decisions and why, files changed, open points, commands to "
+            "verify. For any further round, launch a NEW agent of the same type and give it the handoff path plus the new "
+            "request. Message the finished agent instead only if it ended less than 5 minutes ago and the follow-up is "
+            "small.")
     usd, ev = rows_for("user_away", "slow_tool")
     if usd / total > 0.01:
         add("long_pauses", "Hand off before long pauses", usd, "measured", "low",
@@ -366,7 +379,7 @@ def suggestions(runs):
         cnt = Counter(t for d in runs for t in {a["type"] for a in d["agents"] if a["peak_ctx"] > PEAK_CTX_WARN})
         add("split_phases", "Restart long-lived agents between phases", usd, "upper bound", "medium",
             "Every turn re-reads the whole context. This counts only the part above 150k tokens.",
-            [f"{t}: over 150k in {c}/{n} runs" for t, c in cnt.most_common()],
+            [f"{t}: over 150k in {c} of {n} sessions" for t, c in cnt.most_common()],
             "End a phase with a written handoff and start a fresh agent for the next one. Watch review findings.")
 
     # 5. raw transcript reads
@@ -390,7 +403,7 @@ def suggestions(runs):
         add("model_routing", "Try a smaller model for checker roles", sum(u for u, _ in cands) * 0.5,
             "assumes half the token price and equal token use", "unknown: measure",
             "These roles run on the largest model and mostly verify work.",
-            [f"{t}: {u / total:.0%} of workflow cost" for u, t in cands],
+            [f"{t}: {u / total:.0%} of cost" for u, t in cands],
             "Set `model: sonnet` for one of them for a few runs and keep it only if its findings match the baseline.")
     out.sort(key=lambda x: -x["impact"])
     return out
@@ -408,9 +421,11 @@ def improve_prompt(report):
              "Suggestions can overlap, so don't add them up.", ""]
     for i, s in enumerate(report["suggestions"], 1):
         lines += [f"## {i}. {s['title']}", "",
-                  f"Costs ${s['usd']:.2f} ({s['impact']:.1%} of these runs; {s['basis']}). Risk: {s['risk']}.", "", s["why"], ""]
+                  f"${s['usd']:.2f}, {s['impact']:.1%} of these runs ({s['basis']}). Risk: {s['risk']}.", "", s["why"], ""]
         lines += [f"- {e}" for e in s["evidence"]]
         lines += ["", f"**Change:** {s['action']}", ""]
+        if s.get("snippet"):
+            lines += ["Instruction to add to the orchestrator, adapted to its style:", "", "> " + s["snippet"], ""]
     if not report["suggestions"]:
         lines.append("Nothing stands out in the recent runs.")
     return "\n".join(lines)

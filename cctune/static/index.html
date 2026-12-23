@@ -72,7 +72,7 @@ tbody tr.click:hover, tbody tr.sel { background: color-mix(in srgb, var(--seq) 9
 .sugg { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
 .sugg h3 { margin: 0 0 4px; font-size: 14px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .sugg ul { margin: 6px 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
-.sugg ul li { word-break: break-all; }
+.sugg ul li { overflow-wrap: anywhere; }
 .badge { font-size: 11px; border-radius: 6px; padding: 1px 7px; border: 1px solid var(--border); white-space: nowrap; }
 .rule { font-family: ui-monospace, Menlo, monospace; font-size: 11px; border: 1px solid var(--border); border-radius: 5px; padding: 0 5px; }
 code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
@@ -146,6 +146,11 @@ code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
       <div><div class="small" style="margin-bottom:4px">API-equivalent cost per run</div><div id="wtrend"></div></div>
       <div><div class="small" style="margin-bottom:4px">Measured waste per run <span class="muted">(share of cost)</span></div><div id="atrend"></div></div>
     </div>
+    <div style="margin-top:14px">
+      <h2>How the agents work together <span class="muted small">(last 12 runs; blue bar = share of cost)</span></h2>
+      <div id="wmap" style="overflow-x:auto"></div>
+      <div id="wnotes" class="small" style="margin-top:8px"></div>
+    </div>
     <div class="row2" style="margin-top:14px">
       <div>
         <h2>Agents in this workflow <span class="muted small">(last 12 runs)</span></h2>
@@ -177,6 +182,8 @@ code, .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
         <div class="scroll" id="dfind" style="max-height:300px"></div>
       </div>
     </div>
+    <div id="droundsbox"><div class="small" style="margin:14px 0 6px">Rounds of work, in order <span class="muted">(a round runs from a launch or a wake-up message until the agent reports back)</span></div>
+    <div class="scroll" id="drounds" style="max-height:340px"></div></div>
     <div class="small" style="margin:14px 0 6px">Context size per turn, by agent <span class="muted">(each turn re-reads the whole context; compactions reset it)</span></div>
     <div class="mult" id="dctx"></div>
     <div class="small" style="margin:14px 0 6px">Most expensive tool results <span class="muted">(writing them to cache, then re-reading them every turn they stayed in context)</span></div>
@@ -415,13 +422,44 @@ async function renderWorkflow(name) {
   lineChart($("#wtrend"), t.map(r => ({...r, y: r.usd, tipExtra: extra(r)})), {fmtY: usd, onClick: p => openSession(p.id), label: "API-equivalent cost per run"});
   lineChart($("#atrend"), t.map(r => ({...r, y: r.waste_pct, tipExtra: extra(r)})),
     {fmtY: v => (v*100).toFixed(0)+"%", max: Math.max(0.05, niceMax(Math.max(...t.map(r => r.waste_pct), 0.01))), onClick: p => openSession(p.id), label: "Measured waste share per run"});
+  renderMap(rep.map);
   $("#wagents").innerHTML = rep.agent_types.length ? `<table><thead><tr><th>Agent</th><th class="n" title="agent instances across the last 12 runs">Instances</th><th class="n">Avg cost</th><th class="n">Avg turns</th><th class="n">Avg peak ctx</th><th class="n">Waste</th><th>Model</th></tr></thead><tbody>` +
     rep.agent_types.map(a => `<tr><td>${esc(a.type)}</td><td class="n">${a.runs}</td><td class="n">${usd(a.avg_usd)}</td><td class="n">${a.avg_turns.toFixed(0)}</td>
       <td class="n">${fmt(a.avg_peak)}${a.avg_peak > 150000 ? ' <span class="status-warn" title="over 150k">▲</span>' : ""}</td><td class="n">${pct(a.waste_pct)}</td><td class="small">${esc(Object.keys(a.models).map(m => (m||"?").replace("claude-","")).join(", "))}</td></tr>`).join("") + "</tbody></table>" : "";
   $("#sugg").innerHTML = rep.suggestions.length ? rep.suggestions.map(s => `<div class="sugg"><h3>${esc(s.title)}
       <span class="badge">${usd(s.usd)} · ${pct(s.impact)} of cost</span><span class="badge">${esc(s.basis)}</span><span class="badge">risk: ${esc(s.risk)}</span></h3>
       <div class="small muted">${esc(s.why)}</div>${s.evidence.length ? "<ul>" + s.evidence.map(e => `<li>${esc(e)}</li>`).join("") + "</ul>" : ""}
-      <div class="small"><b>Change:</b> ${esc(s.action)}</div></div>`).join("") : '<div class="empty">Nothing stands out for this workflow.</div>';
+      <div class="small"><b>Change:</b> ${esc(s.action)}</div>${s.snippet ? `<details class="small" style="margin-top:6px"><summary>Instruction to paste into the orchestrator</summary><div class="callout" style="margin-top:6px">${esc(s.snippet)}</div></details>` : ""}</div>`).join("") : '<div class="empty">Nothing stands out for this workflow.</div>';
+}
+
+// Orchestrators on the left, the agents they start to their right.
+function renderMap(m) {
+  const host = $("#wmap"); host.innerHTML = ""; $("#wnotes").innerHTML = "";
+  if (!m) { host.innerHTML = '<div class="empty">No subagents in these runs.</div>'; return; }
+  const depth = {main: 0}; for (let k = 0; k < 6; k++) m.edges.forEach(e => { if (e.from in depth && !(e.to in depth)) depth[e.to] = depth[e.from] + 1; });
+  const nodes = [{type: "main", usd: m.main_usd, share: m.main_share, sub: "orchestrator"}].concat(m.roles.map(r => ({...r,
+    sub: `${r.agents} agent${r.agents === 1 ? "" : "s"} · ${r.rounds} round${r.rounds === 1 ? "" : "s"}${r.verdicts ? ` · ${r.changes}/${r.verdicts} asked for changes` : ""}`})));
+  const cols = {}; nodes.forEach(n => { const d = depth[n.type] ?? 1; (cols[d] = cols[d] || []).push(n); });
+  const bw = 270, bh = 46, gx = 190, gy = 12, nCol = Math.max(...Object.keys(cols).map(Number)) + 1, rows = Math.max(...Object.values(cols).map(c => c.length));
+  const W = nCol * bw + (nCol - 1) * gx + 4, H = rows * (bh + gy) + 4;
+  const svg = el("svg", {width: W, height: H, role: "img", "aria-label": "Which agents start which, and their share of cost"}, host);
+  const pos = {}; for (const d in cols) cols[d].forEach((n, i) => pos[n.type] = {x: 2 + d * (bw + gx), y: 2 + (H - cols[d].length * (bh + gy)) / 2 + i * (bh + gy)});
+  m.edges.forEach(e => { const a = pos[e.from], b = pos[e.to]; if (!a || !b || e.from === e.to) return;
+    const x1 = a.x + bw, y1 = a.y + bh / 2, x2 = b.x, y2 = b.y + bh / 2, n = e.launches + e.messages;
+    el("path", {d: `M${x1},${y1}C${x1 + 70},${y1} ${x1 + 30},${y2} ${x2 - 95},${y2}H${x2}`, fill: "none", stroke: css("--seq-soft"), "stroke-width": Math.min(8, 1.5 + n / 6)}, svg);
+    const t = el("text", {x: x2 - 6, y: y2 - 6, "text-anchor": "end"}, svg); t.textContent = `${e.launches} new${e.messages ? ` · ${e.messages} woken` : ""}`; });
+  nodes.forEach(n => { const p = pos[n.type]; if (!p) return;
+    el("rect", {x: p.x, y: p.y, width: bw, height: bh, rx: 8, fill: css("--surface-1"), stroke: css("--border")}, svg);
+    el("rect", {x: p.x + 1, y: p.y + bh - 5, width: Math.max(2, (bw - 2) * n.share), height: 4, rx: 2, fill: css("--seq")}, svg);
+    const a = el("text", {x: p.x + 10, y: p.y + 17, style: "fill:var(--text-primary);font-size:13px;font-weight:600"}, svg); a.textContent = n.type.length > 26 ? n.type.slice(0, 25) + "…" : n.type;
+    const v = el("text", {x: p.x + bw - 10, y: p.y + 17, "text-anchor": "end", style: "fill:var(--text-primary);font-size:12px"}, svg); v.textContent = `${usd(n.usd)} · ${pct(n.share)}`;
+    const s = el("text", {x: p.x + 10, y: p.y + 33}, svg); s.textContent = n.sub;
+    if (n.type === "main") return;
+    const hit = el("rect", {x: p.x, y: p.y, width: bw, height: bh, fill: "transparent"}, svg);
+    hit.addEventListener("mousemove", e => showTip(e, `<b>${esc(n.type)}</b><div>${usd(n.usd_per_round)} per round (median) · peak context ${fmt(n.peak_ctx)}</div>
+      <div>brief ≈ ${fmt(n.brief_tokens)} tokens · report ≈ ${fmt(n.report_tokens)} tokens</div>${n.resumed ? `<div>${n.fresh_cheaper} of ${n.resumed} later rounds would have been cheaper with a fresh agent</div>` : ""}`));
+    hit.addEventListener("mouseleave", hideTip); });
+  $("#wnotes").innerHTML = m.notes.length ? "<ul style='margin:0;padding-left:18px'>" + m.notes.slice(0, 6).map(x => `<li style="margin-bottom:3px">${esc(x.text)}</li>`).join("") + "</ul>" : "";
 }
 
 function renderCompare(c) {
@@ -456,6 +494,11 @@ async function openSession(id) {
       <div>context ${fmt(a.first_ctx)} → ${fmt(a.peak_ctx)} · cache hit ${pct(a.cache_hit)}</div>`));
     hit.addEventListener("mouseleave", hideTip); });
   $("#dfind").innerHTML = d.findings.some(f => !f.minor) ? `<table><tbody>` + d.findings.filter(f => !f.minor).map(f => `<tr><td><span class="rule">${esc(f.rule)}</span><div class="small muted">${{waste: "measured", potential: "upper bound", info: "context"}[f.level]}</div></td><td><div class="small"><b>${esc(f.agent)}</b></div><div class="small muted">${esc(f.detail)}</div></td><td class="n small">${f.usd ? usd(f.usd) : ""}</td></tr>`).join("") + "</tbody></table>" : '<div class="empty">No findings.</div>';
+  $("#droundsbox").hidden = !d.rounds.length;
+  $("#drounds").innerHTML = `<table><thead><tr><th>Started</th><th>Agent</th><th class="n">Round</th><th class="n">Idle before</th><th class="n">Context at start</th><th class="n">Turns</th><th class="n">Cost</th><th class="n">Cache rebuild</th><th>Verdict</th><th title="Compared with a new agent that reads up to 20k tokens to catch up">Cheaper as</th></tr></thead><tbody>` +
+    d.rounds.map(r => `<tr><td>${esc(dt(r.start))}</td><td title="${esc(r.description || "")}">${esc(r.type)}</td><td class="n">${r.round}</td><td class="n">${r.idle_min == null ? "" : r.idle_min.toFixed(0) + " min"}</td>
+      <td class="n">${fmt(r.ctx_start)}</td><td class="n">${r.turns}</td><td class="n">${usd(r.usd)}</td><td class="n">${r.rebuild_usd ? usd(r.rebuild_usd) : ""}</td><td>${r.verdict === "changes" ? "changes asked" : esc(r.verdict || "")}</td>
+      <td>${r.cheaper === "fresh" ? `<span class="status-warn">▲</span> fresh agent (${usd(r.saving)})` : r.cheaper === "resume" ? "resumed, as done" : esc(r.cheaper || "")}</td></tr>`).join("") + "</tbody></table>";
   const mult = $("#dctx"); mult.innerHTML = "";
   d.agents.filter(a => a.ctx_series.length).forEach(a => { const m = document.createElement("div"); m.className = "m";
     m.innerHTML = `<div class="t"><span class="trunc" style="max-width:130px" title="${esc(a.description||a.type)}">${esc(a.type)}</span><span class="muted">${fmt(a.first_ctx)} → <b style="color:var(--text-primary)">${fmt(a.peak_ctx)}</b></span></div>`;

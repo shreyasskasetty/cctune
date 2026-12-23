@@ -12,7 +12,7 @@ from .analyze import analyze_session
 from .parse import parse_session, session_files
 
 CACHE_DIR = os.path.join(config.HOME, "cache")
-CACHE_VERSION = 8
+CACHE_VERSION = 12
 
 
 def _sig(files, skip):

@@ -1,6 +1,6 @@
 ---
 name: analyze
-description: Analyze Claude Code token use and cost from local session transcripts. Use when the user asks why a session or workflow is expensive or slow, how many tokens or dollars a session, subagent or skill used, where tokens are wasted, or asks to profile, audit or review their Claude Code usage.
+description: Analyze Claude Code token use and cost from local session transcripts. Use when the user asks why a session or workflow is expensive or slow, how many tokens or dollars a session, subagent or skill used, where tokens are wasted, how their agents work together, or asks to profile, audit or review their Claude Code usage or multi-agent setup.
 argument-hint: "[session-id-prefix | workflow-name]"
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/cctune:*)
 ---
@@ -14,6 +14,9 @@ Argument: $ARGUMENTS
 
 ## Steps
 
+0. **No session or workflow named?** Run `"${CLAUDE_PLUGIN_ROOT}/scripts/cctune" report` and summarize it: what was
+   spent, the first change to make, and what the agent map shows. With a workflow name, add `--workflow <name>`. Stop
+   there unless the user wants one session in detail.
 1. **Find the session.** Run `"${CLAUDE_PLUGIN_ROOT}/scripts/cctune" scan --days 7 --limit 20`.
    The first column is the session id prefix; `*` marks sessions active in the last 5 minutes.
    If the argument looks like an id prefix, use it. If it names a workflow (a slash-command skill),

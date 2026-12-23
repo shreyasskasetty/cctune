@@ -10,9 +10,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from cctune.analyze import analyze_session, compare, suggestions, workflow_report  # noqa: E402
-from cctune.parse import parse_session  # noqa: E402
+from cctune.agentmap import role_map  # noqa: E402
+from cctune.parse import parse_session, verdict  # noqa: E402
 from cctune.pricing import price_turn, rates  # noqa: E402
 from cctune.reads import classify  # noqa: E402
+from cctune.report import build  # noqa: E402
 
 OPUS = "claude-opus-5-5"
 
@@ -169,7 +171,7 @@ class ParseTest(TempCase):
         self.assertEqual((r["cause"], r["tokens"]), ("agent_resumed", 100_000))
         self.assertAlmostEqual(r["usd"], 100_000 * (5 - 0.2) / 1e6)
         _, d = analyze_session(sid, agents)
-        self.assertIn("idle_agents", [s["id"] for s in suggestions([d])])
+        self.assertIn("long_pauses", [s["id"] for s in suggestions([d])])
 
     def test_cross_agent_duplicates_compare_content(self):
         def sub(mid, body):
@@ -193,6 +195,67 @@ class ParseTest(TempCase):
         self.assertAlmostEqual(s["usd"], 8.2, places=2)
         self.assertEqual(s["check"]["reported"], 8.5)
         self.assertAlmostEqual(s["check"]["ours"], 8.2, places=2)
+
+
+class AgentMapTest(TempCase):
+    def run_with_rounds(self):
+        """main launches SECRET-critic; it asks for changes, a coder works, then the critic is woken after 20 minutes."""
+        def tool(tid, name, inp, res, minute):
+            r = result(tid, "ok", minute)
+            r["toolUseResult"] = res
+            return [asst("m-" + tid, usage(0, 1_000), [(tid, name, inp)], minute), r]
+        main = [user("<command-name>/SECRET-flow</command-name><command-args>SECRET task</command-args>"),
+                *tool("L1", "Agent", {"prompt": "x" * 400, "description": "SECRET"}, {"agentId": "crit"}, 0),
+                *tool("L2", "Agent", {"prompt": "x" * 400}, {"agentId": "code"}, 5),
+                *tool("M1", "SendMessage", {"to": "crit", "message": "again"}, {"resumedAgentId": "crit"}, 20)]
+        back = lambda tid, text: [(tid, "SubagentHandback", {"message": text})]
+        critic = [asst("c1", usage(0, 30_000, ttl="5m"), minute=1),
+                  asst("c2", usage(30_000, 170_000, ttl="5m"), back("h1", "## Verdict: CHANGES REQUIRED"), minute=2),
+                  user("again", 20, isSidechain=True, isMeta=True),
+                  *[asst(f"c{i}", usage(0 if i == 3 else 200_000, 200_000 if i == 3 else 100, ttl="5m"),
+                         back("h2", "Verdict: **APPROVED**") if i == 9 else (), minute=21) for i in range(3, 10)]]
+        coder = [asst("d1", usage(0, 30_000, ttl="5m"), minute=6)]
+        p = self.session(main, {"agent-crit.jsonl": critic, "agent-code.jsonl": coder})
+        for aid, tid, kind in (("crit", "L1", "SECRET-critic"), ("code", "L2", "SECRET-coder")):
+            write(os.path.join(p[:-6], "subagents", f"agent-{aid}.meta.json"),
+                  [{"agentType": kind, "toolUseId": tid, "description": "SECRET"}])
+        return analyze_session(*parse_session(p))[1]
+
+    def test_rounds_and_advice(self):
+        d = self.run_with_rounds()
+        self.assertEqual([(r["type"], r["round"], r["turns"], r["verdict"]) for r in d["rounds"]],
+                         [("SECRET-critic", 1, 2, "changes"), ("SECRET-coder", 1, 1, None), ("SECRET-critic", 2, 7, "approved")])
+        subs = sum(a["usd"] for a in d["agents"] if a["type"] != "main")
+        self.assertAlmostEqual(sum(r["usd"] for r in d["rounds"]), subs)
+        last = d["rounds"][2]
+        self.assertEqual((last["cheaper"], last["by"]), ("fresh", "main"))
+        # resuming: 200k written, then read on 6 more turns. Fresh: 30k start-up treated the same way.
+        rate = (5 + 6 * 0.2) / 1e6
+        self.assertAlmostEqual(last["saving"], (200_000 - 30_000 - 20_000) * rate, places=4)
+        self.assertAlmostEqual(last["break_even"], 170_000, delta=5)
+        critic = next(r for r in role_map([d])["roles"] if r["type"] == "SECRET-critic")
+        self.assertEqual((critic["verdicts"], critic["changes"], critic["agents"], critic["rounds"]), (2, 1, 1, 2))
+        self.assertAlmostEqual(critic["rework_usd"], d["rounds"][1]["usd"])
+
+    def test_verdicts_are_stated_not_guessed(self):
+        for text, want in [("## 1. Verdict: CHANGES REQUIRED\nOne blocker", "changes"), ("Verdict: not approved yet", "changes"),
+                           ("**Verdict: APPROVE.** I found no blockers", "approved"), ("Stage two: NOT READY, text only", "changes"),
+                           ("All tests pass and it looks good", None), ("I found several problems", None),
+                           ("x" * 2000 + "\nVerdict: approved", "approved")]:
+            self.assertEqual(verdict(text), want, text[:40])
+
+    def test_report_and_sharing(self):
+        d = self.run_with_rounds()
+        plain, shared = build([d]), build([d], share=True)
+        self.assertIn("SECRET-critic", plain)
+        self.assertIn("Start a fresh agent", plain)
+        for word in ("SECRET", "/repo", os.path.basename(self.dir)):
+            self.assertNotIn(word, shared)
+        self.assertIn("reviewer-1", shared)
+        self.assertNotIn("can't be measured", plain)  # both critic reports state a verdict
+        self.assertIsNone(build([]))
+        solo = analyze_session(*parse_session(self.session([asst("m", usage(0, 9))], sid="solo")))[1]
+        self.assertIn("Nothing stands out", build([solo]))
 
 
 class StoreTest(TempCase):
